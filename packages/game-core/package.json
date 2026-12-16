@@ -1,0 +1,13 @@
+{
+  "name": "@val-manager/game-core",
+  "version": "1.0.0-m1",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@val-manager/shared": "*",
+    "@val-manager/engine": "*"
+  }
+}

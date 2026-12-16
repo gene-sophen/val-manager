@@ -1,0 +1,20 @@
+{
+  "name": "val-manager",
+  "version": "1.0.0-m1",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "prebake": "node tools/prebake-maps.ts",
+    "balance": "node tools/balance-cli.ts",
+    "build:web": "npm --workspace @val-manager/web run build",
+    "start:server": "node apps/server/src/main.ts",
+    "test:m1": "node --test packages/shared/tests/*.test.ts packages/engine/tests/*.test.ts packages/game-core/tests/*.test.ts",
+    "test:m2": "node --test apps/server/tests/*.test.ts",
+    "test:all": "node --test packages/shared/tests/*.test.ts packages/engine/tests/*.test.ts packages/game-core/tests/*.test.ts apps/server/tests/*.test.ts apps/web/tests/*.test.ts",
+    "check:layout": "node scripts/check-project-layout.cjs"
+  }
+}

@@ -23,3 +23,9 @@ __pycache__/
 
 # Local builds, migration journals and unpublished diagnostics
 .artifacts/
+node_modules/
+apps/web/dist/
+/data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

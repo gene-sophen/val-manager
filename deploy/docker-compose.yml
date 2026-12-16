@@ -1,0 +1,38 @@
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: val-manager-server
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: "3001"
+      HOST: "0.0.0.0"
+      DB_PATH: "/app/data/val-manager.sqlite"
+      WORKER_COUNT: "2"
+      AUTH_SECRET: "${AUTH_SECRET:-change-this-in-production-env}"
+    volumes:
+      - val_manager_data:/app/data
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: val-manager-nginx
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "${HTTP_PORT:-8080}:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ../apps/web/dist:/usr/share/nginx/html:ro
+      - ../素材库:/usr/share/nginx/media/assets:ro
+
+volumes:
+  val_manager_data:

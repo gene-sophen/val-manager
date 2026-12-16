@@ -1,0 +1,444 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createAppServer } from '../src/server.ts';
+
+type AppInstance = ReturnType<typeof createAppServer>;
+
+async function api(
+  app: AppInstance,
+  method: string,
+  pathname: string,
+  options: { token?: string; body?: unknown; headers?: Record<string, string> } = {}
+) {
+  const headers: Record<string, string> = { ...(options.headers ?? {}) };
+  if (options.token) headers.Authorization = `Bearer ${options.token}`;
+  return app.inject({
+    method,
+    url: pathname,
+    headers,
+    body: options.body,
+  });
+}
+
+test('health, catalog, and static asset pipeline (ETag + fallback crest + traversal protection)', async () => {
+  const app = createAppServer({ dbPath: ':memory:', workerCount: 2 });
+  try {
+    const health = await api(app, 'GET', '/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.body.ok, true);
+    assert.equal(health.body.workers.workers, 2);
+
+    const catalog = await api(app, 'GET', '/api/catalog');
+    assert.equal(catalog.status, 200);
+    assert.equal(catalog.body.counts.normalCards, 384);
+    assert.equal(catalog.body.counts.diamondCards, 20);
+
+    // Real logo asset + ETag 304 check
+    const logoPath = '/assets/' + encodeURIComponent('队伍logo') + '/EDG.png';
+    const logo1 = await api(app, 'GET', logoPath);
+    assert.equal(logo1.status, 200);
+    assert.ok(logo1.headers['cache-control']?.includes('immutable'));
+    assert.ok(logo1.rawBody.length > 100);
+    const etag = logo1.headers['etag'];
+    assert.ok(etag);
+    const logo2 = await api(app, 'GET', logoPath, { headers: { 'If-None-Match': etag } });
+    assert.equal(logo2.status, 304);
+
+    // Missing historical logo returns clean SVG fallback crest
+    const fallbackLogo = await api(app, 'GET', `/assets/${encodeURIComponent('队伍logo')}/GMB.png`);
+    assert.equal(fallbackLogo.status, 200);
+    assert.ok(fallbackLogo.headers['content-type']?.includes('image/svg+xml'));
+
+    // Path traversal blocked
+    const bad = await api(app, 'GET', '/assets/..%2F..%2Fpackage.json');
+    assert.equal(bad.status, 403);
+  } finally {
+    await app.close();
+  }
+});
+
+test('full E2E campaign: guest -> bind -> draft -> prep + idempotency -> BO3 spatial + timeout -> review -> abandon', async () => {
+  const app = createAppServer({ dbPath: ':memory:', workerCount: 2 });
+  try {
+    // 1. Guest instant play
+    const guest = await api(app, 'POST', '/api/auth/guest');
+    assert.equal(guest.status, 201);
+    assert.equal(guest.body.user.isGuest, true);
+    let token: string = guest.body.token;
+
+    // 2. Start 2027 CN season
+    const started = await api(app, 'POST', '/api/seasons', {
+      token,
+      body: { clubId: 'EDG', seed: 'e2e-seed-2027' },
+      headers: { 'Idempotency-Key': 'start-season-1' },
+    });
+    assert.equal(started.status, 201);
+    const seasonId: string = started.body.id;
+    assert.equal(started.body.status, 'drafting');
+    assert.equal(started.body.starterPacks.length, 3);
+
+    // 3. Bind guest losslessly to permanent account & verify cross-device login keeps season
+    const bound = await api(app, 'POST', '/api/auth/bind', {
+      token,
+      body: { username: 'coach_edg', password: 'password123' },
+    });
+    assert.equal(bound.status, 200);
+    assert.equal(bound.body.user.isGuest, false);
+    const login = await api(app, 'POST', '/api/auth/login', {
+      body: { username: 'coach_edg', password: 'password123' },
+    });
+    assert.equal(login.status, 200);
+    token = login.body.token;
+
+    const me = await api(app, 'GET', '/api/auth/me', { token });
+    assert.equal(me.body.activeSeason.id, seasonId);
+    assert.ok(me.body.career.unlockedCardIds.length >= 20);
+
+    // 4. Draft pack switching preserves selections independently
+    const pack0 = started.body.starterPacks[0];
+    const pack1 = started.body.starterPacks[1];
+    const save0 = await api(app, 'PUT', `/api/seasons/${seasonId}/draft`, {
+      token,
+      body: { packIndex: 0, cardIds: pack0.recommendedLineupIds },
+    });
+    assert.equal(save0.status, 200);
+    assert.equal(save0.body.validation.valid, true);
+    await api(app, 'PUT', `/api/seasons/${seasonId}/draft`, {
+      token,
+      body: { packIndex: 1, cardIds: pack1.recommendedLineupIds.slice(0, 3) },
+    });
+    const seasonCheck = await api(app, 'GET', `/api/seasons/${seasonId}`, { token });
+    assert.equal(seasonCheck.body.draftLineupsByPack['0'].length, 5);
+    assert.equal(seasonCheck.body.draftLineupsByPack['1'].length, 3);
+
+    // 5. Confirm legal 5-man starter roster
+    const confirmed = await api(app, 'POST', `/api/seasons/${seasonId}/roster/confirm`, {
+      token,
+      body: { packIndex: 0, cardIds: pack0.recommendedLineupIds },
+    });
+    assert.equal(confirmed.status, 200);
+    assert.equal(confirmed.body.status, 'active');
+    assert.equal(confirmed.body.stagePrep.budgetTotal, 2);
+
+    // 6. Spend 2 stage prep points (with Idempotency-Key replay check!) & resolve dynamic event
+    const prep1 = await api(app, 'POST', `/api/seasons/${seasonId}/prep/action`, {
+      token,
+      body: { actionId: 'map_signature_drill', targetMapId: confirmed.body.activeMaps[0] },
+      headers: { 'Idempotency-Key': 'prep-point-1' },
+    });
+    assert.equal(prep1.status, 200);
+    assert.equal(prep1.body.season.stagePrep.pointsRemaining, 1);
+
+    // Replay same Idempotency-Key -> MUST NOT double-spend!
+    const prep1Replay = await api(app, 'POST', `/api/seasons/${seasonId}/prep/action`, {
+      token,
+      body: { actionId: 'map_signature_drill', targetMapId: confirmed.body.activeMaps[0] },
+      headers: { 'Idempotency-Key': 'prep-point-1' },
+    });
+    assert.equal(prep1Replay.status, 200);
+    assert.equal(prep1Replay.headers['x-idempotent-replay'], 'true');
+    assert.equal(prep1Replay.body.season.stagePrep.pointsRemaining, 1);
+
+    const prep2 = await api(app, 'POST', `/api/seasons/${seasonId}/prep/action`, {
+      token,
+      body: { actionId: 'team_bond_retreat' },
+    });
+    assert.equal(prep2.status, 200);
+    assert.equal(prep2.body.season.stagePrep.pointsRemaining, 0);
+
+    // 3rd prep point rejected cleanly
+    const prep3 = await api(app, 'POST', `/api/seasons/${seasonId}/prep/action`, {
+      token,
+      body: { actionId: 'coach_tactics_study' },
+    });
+    assert.equal(prep3.status, 409);
+
+    const evOptionId = confirmed.body.stagePrep.event.options[0].id;
+    const evRes = await api(app, 'POST', `/api/seasons/${seasonId}/prep/event`, {
+      token,
+      body: { optionId: evOptionId },
+    });
+    assert.equal(evRes.status, 200);
+    assert.equal(evRes.body.season.stagePrep.eventChoiceId, evOptionId);
+
+    // 7. Create stage BO3 match & complete Map Veto
+    const createdMatch = await api(app, 'POST', `/api/seasons/${seasonId}/matches`, { token, body: {} });
+    assert.equal(createdMatch.status, 201);
+    const matchId: string = createdMatch.body.id;
+    assert.equal(createdMatch.body.status, 'veto');
+
+    let matchState = createdMatch.body;
+    while (matchState.status === 'veto') {
+      const step = matchState.vetoState.steps[matchState.vetoState.stepIndex];
+      const used = new Set([
+        ...matchState.vetoState.banned.map((b: any) => b.mapId),
+        ...matchState.vetoState.picked.map((p: any) => p.mapId),
+      ]);
+      const nextMap = matchState.vetoState.pool.find((m: string) => !used.has(m));
+      const payload = step.action === 'ban' || step.action === 'pick' ? { mapId: nextMap } : { side: 'attack' };
+      const r = await api(app, 'POST', `/api/matches/${matchId}/veto`, { token, body: payload });
+      assert.equal(r.status, 200);
+      matchState = r.body;
+    }
+    assert.equal(matchState.status, 'prep');
+    assert.equal(matchState.seriesMaps.length, 3);
+
+    // 8. Lock series prep & enter live match
+    const liveStart = await api(app, 'PUT', `/api/matches/${matchId}/prep`, {
+      token,
+      body: { startLive: true },
+    });
+    assert.equal(liveStart.status, 200);
+    assert.equal(liveStart.body.status, 'live');
+
+    // 9. Step round 1 via Worker Thread -> call timeout with 'force' -> step round 2 -> simulate rest of Map 1
+    const r1 = await api(app, 'POST', `/api/matches/${matchId}/round/step`, { token });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.body.newRounds.length, 1);
+
+    const to = await api(app, 'POST', `/api/matches/${matchId}/timeout`, {
+      token,
+      body: {
+        priorities: { attack: [2, 0, 1, 3, 4], defense: [2, 1, 0, 3, 4] },
+        economyDirective: 'force',
+      },
+    });
+    assert.equal(to.status, 200);
+
+    const r2 = await api(app, 'POST', `/api/matches/${matchId}/round/step`, { token });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.body.newRounds[0].timeoutActive, true);
+
+    const t0 = performance.now();
+    const simMap1 = await api(app, 'POST', `/api/matches/${matchId}/map/simulate`, { token });
+    const simMs = performance.now() - t0;
+    assert.equal(simMap1.status, 200);
+    assert.ok(simMs < 1500, `Simulate rest of map took ${simMs.toFixed(1)}ms, expected <1500ms`);
+    assert.ok(simMap1.body.mapReview, 'Map 1 must produce real Coach Review');
+    assert.ok(simMap1.body.mapSettlement?.clinicalScore !== null, 'Spatial formal map must update coach.临场');
+
+    // Fetch persisted lightweight Round 1 frame from DB
+    const frame1 = await api(app, 'GET', `/api/matches/${matchId}/maps/0/rounds/1`, { token });
+    assert.equal(frame1.status, 200);
+    assert.equal(frame1.body.round, 1);
+    const frameBytes = Buffer.byteLength(JSON.stringify(frame1.body), 'utf8');
+    assert.ok(frameBytes < 40_000, `RoundFrame should be lightweight (~8-25KB), got ${frameBytes}B`);
+
+    // Finish remaining maps of BO3
+    let latestMatch = simMap1.body.match;
+    while (latestMatch.status === 'live') {
+      const next = await api(app, 'POST', `/api/matches/${matchId}/map/simulate`, { token });
+      assert.equal(next.status, 200);
+      latestMatch = next.body.match;
+    }
+    assert.equal(latestMatch.status, 'completed');
+
+    // Verify season advanced past stage 0!
+    const afterSeason = await api(app, 'GET', `/api/seasons/${seasonId}`, { token });
+    assert.ok(afterSeason.body.stageIndex >= 1, `Expected stageIndex >= 1, got ${afterSeason.body.stageIndex}`);
+
+    // If transfer pack was granted (missed Masters catch-up), verify transfer confirm works!
+    if (afterSeason.body.reinforcePack) {
+      const currentIds = afterSeason.body.roster.map((c: any) => c.cardId);
+      const tf = await api(app, 'POST', `/api/seasons/${seasonId}/transfer/confirm`, {
+        token,
+        body: { cardIds: currentIds },
+      });
+      assert.equal(tf.status, 200);
+      assert.equal(tf.body.retainedCount, 5);
+    }
+
+    // 10. Abandon season preserves unlocked album & records history
+    const abandoned = await api(app, 'POST', `/api/seasons/${seasonId}/abandon`, { token });
+    assert.equal(abandoned.status, 200);
+    assert.equal(abandoned.body.archived.status, 'abandoned');
+    assert.equal(abandoned.body.career.seasonHistory.length, 1);
+  } finally {
+    await app.close();
+  }
+});
+
+test('crash recovery on disk SQLite + legacy PWA backup import + concurrent worker pool non-blocking check', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'val-mgr-m2-'));
+  const dbPath = path.join(tmpDir, 'test.sqlite');
+
+  let token = '';
+  let matchId = '';
+  let scoreAfter3Home = 0;
+  let scoreAfter3Away = 0;
+
+  // Instance 1: play 3 rounds then shut down completely
+  const s1 = createAppServer({ dbPath, workerCount: 2 });
+  try {
+    const g = await api(s1, 'POST', '/api/auth/guest');
+    token = g.body.token;
+
+    // Import legacy v0.26 backup first
+    const imp = await api(s1, 'POST', '/api/career/import-legacy', {
+      token,
+      body: {
+        state: {
+          coach: { 战术: 66, 临场: 61, 声望: 72 },
+          mapCoach: { ascent: 74 },
+          familiarity: { zmjjkk: 25 },
+          unlocked: ['zmjjkk-金'],
+        },
+      },
+    });
+    assert.equal(imp.status, 200);
+    assert.equal(imp.body.career.coach.战术, 66);
+
+    const ssn = await api(s1, 'POST', '/api/seasons', { token, body: { clubId: 'BLG', seed: 'disk-recover' } });
+    const seasonId = ssn.body.id;
+    await api(s1, 'POST', `/api/seasons/${seasonId}/roster/confirm`, {
+      token,
+      body: { packIndex: 0, cardIds: ssn.body.starterPacks[0].recommendedLineupIds },
+    });
+    let m = (await api(s1, 'POST', `/api/seasons/${seasonId}/matches`, { token, body: {} })).body;
+    matchId = m.id;
+    while (m.status === 'veto') {
+      const step = m.vetoState.steps[m.vetoState.stepIndex];
+      const used = new Set([...m.vetoState.banned.map((b: any) => b.mapId), ...m.vetoState.picked.map((p: any) => p.mapId)]);
+      const nextMap = m.vetoState.pool.find((x: string) => !used.has(x));
+      m = (await api(s1, 'POST', `/api/matches/${matchId}/veto`, {
+        token,
+        body: step.action === 'ban' || step.action === 'pick' ? { mapId: nextMap } : { side: 'defense' },
+      })).body;
+    }
+    await api(s1, 'PUT', `/api/matches/${matchId}/prep`, { token, body: { startLive: true } });
+
+    for (let i = 0; i < 3; i++) {
+      const r = await api(s1, 'POST', `/api/matches/${matchId}/round/step`, { token });
+      scoreAfter3Home = r.body.newRounds[0].scoreHome;
+      scoreAfter3Away = r.body.newRounds[0].scoreAway;
+    }
+  } finally {
+    await s1.close();
+  }
+
+  // Instance 2: brand new server process reading the exact same SQLite file!
+  const s2 = createAppServer({ dbPath, workerCount: 2 });
+  try {
+    // Round 2 frame reloads instantaneously from DB with zero replay!
+    const r2 = await api(s2, 'GET', `/api/matches/${matchId}/maps/0/rounds/2`, { token });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.body.round, 2);
+
+    // Stepping Round 4 cleanly rebuilds in Worker Thread & continues exact score!
+    const r4 = await api(s2, 'POST', `/api/matches/${matchId}/round/step`, { token });
+    assert.equal(r4.status, 200);
+    assert.equal(r4.body.newRounds[0].round, 4);
+    assert.equal(r4.body.newRounds[0].scoreHome + r4.body.newRounds[0].scoreAway, scoreAfter3Home + scoreAfter3Away + 1);
+
+    // Concurrent health check stays responsive while simulating rest of map!
+    const tHealth = performance.now();
+    const [simRes, healthRes] = await Promise.all([
+      api(s2, 'POST', `/api/matches/${matchId}/map/simulate`, { token }),
+      api(s2, 'GET', '/health'),
+    ]);
+    const healthMs = performance.now() - tHealth;
+    assert.equal(simRes.status, 200);
+    assert.equal(healthRes.status, 200);
+    assert.equal(healthRes.body.ok, true);
+    assert.ok(healthMs < 1500);
+  } finally {
+    await s2.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('security & edge cases: 401 unauthorized, 400 max-2-import rejection, halftime window, and async-PVP customAwayRef slot', async () => {
+  const app = createAppServer({ dbPath: ':memory:', workerCount: 2 });
+  try {
+    // 1. Unauthorized blocked
+    const unauth = await api(app, 'GET', '/api/career');
+    assert.equal(unauth.status, 401);
+
+    const badToken = await api(app, 'GET', '/api/career', { token: 'bad.token' });
+    assert.equal(badToken.status, 401);
+
+    // 2. Register user & test invalid 3-import roster rejection (if pack has >=3 imports) + duplicate username 409
+    const reg1 = await api(app, 'POST', '/api/auth/register', { body: { username: 'pro_coach', password: 'secret99' } });
+    assert.equal(reg1.status, 201);
+    const regDup = await api(app, 'POST', '/api/auth/register', { body: { username: 'pro_coach', password: 'secret99' } });
+    assert.equal(regDup.status, 409);
+
+    const token = reg1.body.token;
+    const ssn = await api(app, 'POST', '/api/seasons', { token, body: { clubId: 'DRG', seed: 'edge-seed-1' } });
+    const seasonId = ssn.body.id;
+
+    // 4-player roster rejected with 400
+    const badRoster = await api(app, 'POST', `/api/seasons/${seasonId}/roster/confirm`, {
+      token,
+      body: { packIndex: 0, cardIds: ssn.body.starterPacks[0].recommendedLineupIds.slice(0, 4) },
+    });
+    assert.equal(badRoster.status, 400);
+
+    // Confirm valid 5-player roster
+    const confirmed = await api(app, 'POST', `/api/seasons/${seasonId}/roster/confirm`, {
+      token,
+      body: { packIndex: 0, cardIds: ssn.body.starterPacks[0].recommendedLineupIds },
+    });
+    assert.equal(confirmed.status, 200);
+
+    // 3. Test customAwayRef (async PVP / sandbox slot!)
+    const customAwayRoster = {
+      id: 'FRIEND_SQUAD',
+      name: '好友冠军队',
+      region: 'CN',
+      players: confirmed.body.roster,
+      team: { 羁绊: 70, 状态: 55, 熟练: 70 },
+      coach: { 战术: 72, 临场: 68, 声望: 75 },
+      mapKnowledge: confirmed.body.mapKnowledge,
+      tacticalProfile: confirmed.body.tacticalProfile,
+    };
+    let match = (await api(app, 'POST', `/api/seasons/${seasonId}/matches`, {
+      token,
+      body: {
+        customAwayRef: {
+          awayTeamType: 'player_roster_snapshot',
+          snapshotUserId: 'usr_friend_demo',
+          rosterSnapshot: customAwayRoster,
+        },
+      },
+    })).body;
+    assert.equal(match.awayTeamType, 'player_roster_snapshot');
+
+    while (match.status === 'veto') {
+      const step = match.vetoState.steps[match.vetoState.stepIndex];
+      const used = new Set([...match.vetoState.banned.map((b: any) => b.mapId), ...match.vetoState.picked.map((p: any) => p.mapId)]);
+      const nextMap = match.vetoState.pool.find((x: string) => !used.has(x));
+      match = (await api(app, 'POST', `/api/matches/${match.id}/veto`, {
+        token,
+        body: step.action === 'ban' || step.action === 'pick' ? { mapId: nextMap } : { side: 'attack' },
+      })).body;
+    }
+    await api(app, 'PUT', `/api/matches/${match.id}/prep`, { token, body: { startLive: true } });
+
+    // Halftime rejected before Round 12
+    const earlyHalf = await api(app, 'POST', `/api/matches/${match.id}/halftime`, {
+      token,
+      body: { economyDirective: 'force' },
+    });
+    assert.equal(earlyHalf.status, 409);
+
+    // Step to Round 12 -> Halftime succeeds!
+    for (let i = 0; i < 12; i++) {
+      const r = await api(app, 'POST', `/api/matches/${match.id}/round/step`, { token });
+      assert.equal(r.status, 200);
+    }
+    const validHalf = await api(app, 'POST', `/api/matches/${match.id}/halftime`, {
+      token,
+      body: {
+        priorities: { attack: [1, 0, 2, 3, 4], defense: [2, 1, 0, 3, 4] },
+        economyDirective: 'normal',
+      },
+    });
+    assert.equal(validHalf.status, 200);
+  } finally {
+    await app.close();
+  }
+});

@@ -1,0 +1,394 @@
+import { useCallback, useEffect, useState } from 'react';
+import { api, getStoredToken, setStoredToken } from './api';
+import type {
+  AuthUser,
+  CareerProfile,
+  CatalogResponse,
+  EconomyDirective,
+  MapId,
+  MatchView,
+  SeasonView,
+  Side,
+  TacticalPriorities,
+} from './types';
+import { SfxToggleButton } from './components/SfxToggleButton';
+import { AccountView } from './views/AccountView';
+import { AlbumView } from './views/AlbumView';
+import { MatchBroadcast } from './views/MatchBroadcast';
+import { PrepRoom } from './views/PrepRoom';
+import { RosterWorkbench } from './views/RosterWorkbench';
+import { SeasonHub } from './views/SeasonHub';
+import { WelcomeView } from './views/WelcomeView';
+
+type TabRoute = 'hub' | 'workbench' | 'album' | 'account' | 'prep' | 'match';
+
+export function App() {
+  const [catalog, setCatalog] = useState<CatalogResponse | null>(null);
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [career, setCareer] = useState<CareerProfile | null>(null);
+  const [season, setSeason] = useState<SeasonView | null>(null);
+  const [match, setMatch] = useState<MatchView | null>(null);
+  const [route, setRoute] = useState<TabRoute>('hub');
+  const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [toast, setToast] = useState<string | null>(null);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    setTimeout(() => {
+      setToast((cur) => (cur === msg ? null : cur));
+    }, 3200);
+  }, []);
+
+  const hydrateSession = useCallback(async () => {
+    const cat = await api.getCatalog();
+    setCatalog(cat);
+
+    if (getStoredToken()) {
+      try {
+        const me = await api.getMe();
+        setUser(me.user);
+        setCareer(me.career);
+        if (me.activeSeason) {
+          const s = await api.getSeason(me.activeSeason.id);
+          setSeason(s);
+          if (s.status === 'drafting') setRoute('workbench');
+        }
+      } catch {
+        setStoredToken(null);
+      }
+    }
+    setLoading(false);
+  }, []);
+
+  useEffect(() => {
+    hydrateSession().catch((err) => {
+      notify(err instanceof Error ? err.message : '初始化失败');
+      setLoading(false);
+    });
+  }, [hydrateSession, notify]);
+
+  const runAction = async <T,>(fn: () => Promise<T>): Promise<T> => {
+    setBusy(true);
+    try {
+      return await fn();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '操作失败';
+      notify(msg);
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleStartSeason = async (clubId: string, seed?: string) => {
+    await runAction(async () => {
+      if (!getStoredToken()) {
+        const guest = await api.createGuest();
+        setStoredToken(guest.token);
+        setUser(guest.user);
+      }
+      const s = await api.startSeason(clubId, seed);
+      const me = await api.getMe();
+      setCareer(me.career);
+      setSeason(s);
+      setMatch(null);
+      setRoute('workbench');
+      notify(`已开启 ${s.clubId} ${s.year} 赛年，点击开启卡包组建五人首发！`);
+    });
+  };
+
+  const handleLogin = async (username: string, password: string) => {
+    await runAction(async () => {
+      const res = await api.login(username, password);
+      setStoredToken(res.token);
+      setUser(res.user);
+      const me = await api.getMe();
+      setCareer(me.career);
+      if (me.activeSeason) {
+        const s = await api.getSeason(me.activeSeason.id);
+        setSeason(s);
+        setRoute(s.status === 'drafting' ? 'workbench' : 'hub');
+      } else {
+        setSeason(null);
+        setRoute('hub');
+      }
+      notify(`欢迎回来，${res.user.username}`);
+    });
+  };
+
+  const handleBind = async (username: string, password: string) => {
+    await runAction(async () => {
+      const res = await api.bindAccount(username, password);
+      setStoredToken(res.token);
+      setUser(res.user);
+      notify(`账号 ${res.user.username} 绑定成功，进度已永久同步云端！`);
+    });
+  };
+
+  const handleImportLegacy = async (jsonText: string) => {
+    await runAction(async () => {
+      const parsed = JSON.parse(jsonText) as Record<string, unknown>;
+      const res = await api.importLegacyBackup(parsed);
+      setCareer(res.career);
+      notify(`旧版存档迁移成功：图鉴 ${res.summary.importedUnlockedCount} 张、熟识 ${res.summary.importedFamiliarityCount} 人`);
+    });
+  };
+
+  const handleLaunchMatch = async () => {
+    if (!season) return;
+    await runAction(async () => {
+      const m = await api.createStageMatch(season.id, false);
+      setMatch(m);
+      setRoute(m.status === 'live' || m.status === 'completed' ? 'match' : 'prep');
+    });
+  };
+
+  const handleRefreshHub = async () => {
+    if (season) {
+      const s = await api.getSeason(season.id);
+      setSeason(s);
+    }
+    if (getStoredToken()) {
+      const me = await api.getMe();
+      setCareer(me.career);
+    }
+    setRoute('hub');
+  };
+
+  if (loading || !catalog) {
+    return (
+      <div style={{ minHeight: '100dvh', display: 'grid', placeItems: 'center', fontWeight: 800, color: 'var(--ink-muted)' }}>
+        正在连接 2027 赛年云端执教台…
+      </div>
+    );
+  }
+
+  // Full-immersion Live Match Broadcast (no bottom nav / sidebar jump!)
+  if (route === 'match' && season && match) {
+    return (
+      <>
+        {toast && <div className="toast-bar">{toast}</div>}
+        <MatchBroadcast
+          catalog={catalog}
+          season={season}
+          match={match}
+          busy={busy}
+          onStepRound={() =>
+            runAction(async () => {
+              const res = await api.stepRound(match.id);
+              setMatch(res.match);
+              return res;
+            })
+          }
+          onSimulateMap={() =>
+            runAction(async () => {
+              const res = await api.simulateRestOfMap(match.id);
+              setMatch(res.match);
+              return res;
+            })
+          }
+          onCallTimeout={(payload: { priorities: TacticalPriorities; economyDirective: EconomyDirective }) =>
+            runAction(async () => {
+              const res = await api.callTimeout(match.id, payload);
+              setMatch(res.match);
+              notify('战术暂停部署生效！未来 3 回合首推战术权重拉升至 76%');
+            })
+          }
+          onApplyHalftime={(payload: { priorities: TacticalPriorities; economyDirective: EconomyDirective }) =>
+            runAction(async () => {
+              const res = await api.applyHalftime(match.id, payload);
+              setMatch(res.match);
+              notify('中场部署已更新');
+            })
+          }
+          onBackHub={() => void handleRefreshHub()}
+        />
+      </>
+    );
+  }
+
+  const navItems: Array<{ id: TabRoute; label: string; disabled?: boolean }> = [
+    { id: 'hub', label: '赛季指挥台' },
+    { id: 'workbench', label: season?.reinforcePack ? '转会补强' : '建队与阵容', disabled: !season },
+    { id: 'album', label: '图鉴荣誉', disabled: !career },
+    { id: 'account', label: '云端账号', disabled: !user },
+  ];
+
+  return (
+    <div className="app-shell">
+      {toast && <div className="toast-bar">{toast}</div>}
+
+      {/* Desktop Tactile Sidebar */}
+      <aside className="sidebar-nav" aria-label="主导航">
+        <div className="sidebar-brand">
+          <span className="sidebar-brand-dot" />
+          VAL MANAGER
+        </div>
+        {navItems.map((item) => (
+          <button
+            key={item.id}
+            type="button"
+            className="nav-item"
+            disabled={item.disabled}
+            aria-current={route === item.id ? 'page' : undefined}
+            onClick={() => setRoute(item.id)}
+          >
+            {item.label}
+          </button>
+        ))}
+      </aside>
+
+      <main className="app-main">
+        <header className="topbar">
+          <h1 className="topbar-title">
+            <span>VAL MANAGER</span>
+            {season && <span className="badge badge-blue">{season.clubId} · {season.year}</span>}
+          </h1>
+          <div className="row" style={{ gap: 6 }}>
+            <SfxToggleButton />
+            {user && (
+              <span className={`badge ${user.isGuest ? 'badge-amber' : 'badge-green'}`}>
+                {user.isGuest ? '游客云存档' : user.username}
+              </span>
+            )}
+          </div>
+        </header>
+
+        <div className="page-wrap">
+          {!season || (route === 'hub' && season.status === 'abandoned') ? (
+            <WelcomeView
+              catalog={catalog}
+              user={user}
+              busy={busy}
+              onStartSeason={handleStartSeason}
+              onLogin={handleLogin}
+            />
+          ) : route === 'prep' && match ? (
+            <PrepRoom
+              catalog={catalog}
+              season={season}
+              match={match}
+              busy={busy}
+              onSubmitVeto={(payload: { mapId?: MapId; side?: Side }) =>
+                runAction(async () => {
+                  const updated = await api.submitVeto(match.id, payload);
+                  setMatch(updated);
+                })
+              }
+              onUpdatePrep={(payload) =>
+                runAction(async () => {
+                  const updated = await api.updateMatchPrep(match.id, payload);
+                  setMatch(updated);
+                  if (updated.status === 'live') setRoute('match');
+                })
+              }
+              onBackHub={() => void handleRefreshHub()}
+            />
+          ) : route === 'workbench' ? (
+            <RosterWorkbench
+              season={season}
+              busy={busy}
+              onSaveDraft={(packIndex, cardIds) =>
+                runAction(async () => {
+                  await api.saveDraft(season.id, packIndex, cardIds);
+                })
+              }
+              onConfirmStarter={(packIndex, cardIds) =>
+                runAction(async () => {
+                  const updated = await api.confirmRoster(season.id, packIndex, cardIds);
+                  setSeason(updated);
+                  setRoute('hub');
+                  notify('首发五人确认完毕！先在指挥台完成阶段备战再开赛');
+                })
+              }
+              onConfirmTransfer={(cardIds) =>
+                runAction(async () => {
+                  const res = await api.confirmTransfer(season.id, cardIds);
+                  setSeason(res.season);
+                  setRoute('hub');
+                  notify(`转会名单确认完毕（保留老将 ${res.retainedCount}/5）`);
+                })
+              }
+            />
+          ) : route === 'album' && career ? (
+            <AlbumView catalog={catalog} career={career} />
+          ) : route === 'account' && user && career ? (
+            <AccountView
+              user={user}
+              career={career}
+              busy={busy}
+              onBind={handleBind}
+              onLogin={handleLogin}
+              onImportLegacy={handleImportLegacy}
+              onLogout={() => {
+                setStoredToken(null);
+                setUser(null);
+                setCareer(null);
+                setSeason(null);
+                setMatch(null);
+                setRoute('hub');
+                notify('已退出登录');
+              }}
+            />
+          ) : (
+            <SeasonHub
+              catalog={catalog}
+              season={season}
+              busy={busy}
+              onPrepAction={(payload) =>
+                runAction(async () => {
+                  const res = await api.applyPrepAction(season.id, payload);
+                  setSeason(res.season);
+                  notify(res.result.attribution.title);
+                })
+              }
+              onResolveEvent={(optionId) =>
+                runAction(async () => {
+                  const res = await api.resolveEvent(season.id, optionId);
+                  setSeason(res.season);
+                  notify(res.outcome.attribution.title);
+                })
+              }
+              onLaunchMatch={handleLaunchMatch}
+              onGoTransfer={() => setRoute('workbench')}
+              onAbandonSeason={() =>
+                runAction(async () => {
+                  const res = await api.abandonSeason(season.id);
+                  setCareer(res.career);
+                  setSeason(null);
+                  setMatch(null);
+                  setRoute('hub');
+                  notify('已归档当前赛年，图鉴与荣誉已永久保留');
+                })
+              }
+              onStartNewSeason={() => {
+                setSeason(null);
+                setMatch(null);
+                setRoute('hub');
+              }}
+            />
+          )}
+        </div>
+      </main>
+
+      {/* Mobile Portrait Bottom Nav (only shown once a season or account is active) */}
+      {(season || user) && (
+        <nav className="bottom-nav" aria-label="底部导航">
+          {navItems.map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              className="nav-item"
+              disabled={item.disabled}
+              aria-current={route === item.id ? 'page' : undefined}
+              onClick={() => setRoute(item.id)}
+            >
+              {item.label}
+            </button>
+          ))}
+        </nav>
+      )}
+    </div>
+  );
+}
