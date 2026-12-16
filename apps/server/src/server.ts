@@ -36,6 +36,8 @@ export interface AppServerOptions {
   authSecret?: string;
   workerCount?: number;
   assetsRoot?: string;
+  trustProxy?: boolean;
+  corsOrigin?: string;
 }
 
 export interface RunningAppServer {
@@ -75,8 +77,26 @@ function sendJson(res: http.ServerResponse, statusCode: number, data: unknown): 
   res.end(body);
 }
 
+function getClientIp(req: http.IncomingMessage, trustProxy: boolean): string {
+  if (trustProxy) {
+    const realIp = req.headers['x-real-ip'];
+    if (typeof realIp === 'string' && realIp.trim()) return realIp.trim();
+    const fwd = req.headers['x-forwarded-for'];
+    if (typeof fwd === 'string' && fwd.trim()) {
+      const first = fwd.split(',')[0]?.trim();
+      if (first) return first;
+    }
+  }
+  return req.socket.remoteAddress ?? 'local';
+}
+
 function serveStaticAsset(req: http.IncomingMessage, res: http.ServerResponse, urlPath: string, assetsRoot: string): void {
-  const rel = decodeURIComponent(urlPath.replace(/^\/assets\/+/, ''));
+  let rel: string;
+  try {
+    rel = decodeURIComponent(urlPath.replace(/^\/assets\/+/, ''));
+  } catch {
+    throw new HttpError(400, 'INVALID_PATH', '非法静态资源路径编码');
+  }
   const resolved = path.resolve(assetsRoot, rel);
   if (!resolved.startsWith(path.resolve(assetsRoot) + path.sep)) {
     throw new HttpError(403, 'FORBIDDEN_PATH', '非法静态资源路径');
@@ -121,6 +141,9 @@ export function createAppServer(options: AppServerOptions = {}) {
   const rateLimiter = new RateLimiter();
   const service = new CampaignService(db, workers);
   const assetsRoot = options.assetsRoot ?? ASSETS_ROOT;
+  const trustProxy =
+    options.trustProxy ?? (process.env.TRUST_PROXY === '1' || process.env.TRUST_PROXY === 'true');
+  const corsOrigin = options.corsOrigin ?? process.env.CORS_ORIGIN ?? '*';
   const startedAt = Date.now();
 
   const requireAuth = (req: http.IncomingMessage) => {
@@ -133,7 +156,7 @@ export function createAppServer(options: AppServerOptions = {}) {
   };
 
   const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Origin', corsOrigin);
     res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, Idempotency-Key');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
 
@@ -209,16 +232,21 @@ export function createAppServer(options: AppServerOptions = {}) {
 
     // Public auth endpoints
     if (method === 'POST' && pathname === '/api/auth/guest') {
-      rateLimiter.check(`ip:${req.socket.remoteAddress ?? 'local'}:guest`, 30, 60_000);
+      const clientIp = getClientIp(req, trustProxy);
+      rateLimiter.check(`ip:${clientIp}:guest`, 30, 60_000);
       sendJson(res, 201, auth.createGuest());
       return;
     }
     if (method === 'POST' && pathname === '/api/auth/register') {
+      const clientIp = getClientIp(req, trustProxy);
+      rateLimiter.check(`ip:${clientIp}:auth`, 30, 60_000);
       const body = await readJsonBody(req);
       sendJson(res, 201, auth.register(String(body.username ?? ''), String(body.password ?? '')));
       return;
     }
     if (method === 'POST' && pathname === '/api/auth/login') {
+      const clientIp = getClientIp(req, trustProxy);
+      rateLimiter.check(`ip:${clientIp}:auth`, 30, 60_000);
       const body = await readJsonBody(req);
       sendJson(res, 200, auth.login(String(body.username ?? ''), String(body.password ?? '')));
       return;

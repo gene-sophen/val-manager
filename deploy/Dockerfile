@@ -26,14 +26,18 @@ COPY 素材库/地图风格 ./素材库/地图风格
 COPY 素材库/地图官方 ./素材库/地图官方
 
 # Link local workspaces offline (zero external runtime dependencies for Node 26 server)
-RUN npm install --offline --no-audit --no-fund --ignore-scripts \
-  && mkdir -p /app/data \
+RUN mkdir -p /app/node_modules/@val-manager /app/data \
+  && ln -s ../../packages/shared /app/node_modules/@val-manager/shared \
+  && ln -s ../../packages/engine /app/node_modules/@val-manager/engine \
+  && ln -s ../../packages/game-core /app/node_modules/@val-manager/game-core \
+  && ln -s ../../apps/server /app/node_modules/@val-manager/server \
   && chown -R node:node /app
 
 USER node
 ENV NODE_ENV=production
 ENV PORT=3001
 ENV HOST=0.0.0.0
+ENV TRUST_PROXY=1
 ENV DB_PATH=/app/data/val-manager.sqlite
 ENV WORKER_COUNT=2
 
