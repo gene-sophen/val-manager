@@ -1,7 +1,5 @@
-name: Publish mobile PWA
+name: Publish legacy mobile PWA (manual)
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 permissions:
   contents: read
