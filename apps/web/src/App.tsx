@@ -11,6 +11,7 @@ import type {
   Side,
   TacticalPriorities,
 } from './types';
+import { IconAlbum, IconCards, IconHub, IconUser } from './components/Icons';
 import { SfxToggleButton } from './components/SfxToggleButton';
 import { AccountView } from './views/AccountView';
 import { AlbumView } from './views/AlbumView';
@@ -192,7 +193,7 @@ export function App() {
             runAction(async () => {
               const res = await api.callTimeout(match.id, payload);
               setMatch(res.match);
-              notify('战术暂停部署生效！未来 3 回合首推战术权重拉升至 76%');
+              notify('战术暂停生效 · 未来 3 分首推权重 76%');
             })
           }
           onApplyHalftime={(payload: { priorities: TacticalPriorities; economyDirective: EconomyDirective }) =>
@@ -208,11 +209,17 @@ export function App() {
     );
   }
 
-  const navItems: Array<{ id: TabRoute; label: string; disabled?: boolean }> = [
-    { id: 'hub', label: '赛季指挥台' },
-    { id: 'workbench', label: season?.reinforcePack ? '转会补强' : '建队与阵容', disabled: !season },
-    { id: 'album', label: '图鉴荣誉', disabled: !career },
-    { id: 'account', label: '云端账号', disabled: !user },
+  const navItems: Array<{ id: TabRoute; label: string; shortLabel: string; icon: typeof IconHub; disabled?: boolean }> = [
+    { id: 'hub', label: '赛季指挥台', shortLabel: '指挥台', icon: IconHub },
+    {
+      id: 'workbench',
+      label: season?.reinforcePack ? '转会补强' : '建队与阵容',
+      shortLabel: season?.reinforcePack ? '转会' : '阵容',
+      icon: IconCards,
+      disabled: !season,
+    },
+    { id: 'album', label: '图鉴荣誉', shortLabel: '图鉴', icon: IconAlbum, disabled: !career },
+    { id: 'account', label: '云端账号', shortLabel: '账号', icon: IconUser, disabled: !user },
   ];
 
   return (
@@ -225,18 +232,22 @@ export function App() {
           <span className="sidebar-brand-dot" />
           VAL MANAGER
         </div>
-        {navItems.map((item) => (
-          <button
-            key={item.id}
-            type="button"
-            className="nav-item"
-            disabled={item.disabled}
-            aria-current={route === item.id ? 'page' : undefined}
-            onClick={() => setRoute(item.id)}
-          >
-            {item.label}
-          </button>
-        ))}
+        {navItems.map((item) => {
+          const Icon = item.icon;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className="nav-item"
+              disabled={item.disabled}
+              aria-current={route === item.id ? 'page' : undefined}
+              onClick={() => setRoute(item.id)}
+            >
+              <Icon size={17} />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
       </aside>
 
       <main className="app-main">
@@ -375,18 +386,22 @@ export function App() {
       {/* Mobile Portrait Bottom Nav (only shown once a season or account is active) */}
       {(season || user) && (
         <nav className="bottom-nav" aria-label="底部导航">
-          {navItems.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              className="nav-item"
-              disabled={item.disabled}
-              aria-current={route === item.id ? 'page' : undefined}
-              onClick={() => setRoute(item.id)}
-            >
-              {item.label}
-            </button>
-          ))}
+          {navItems.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className="nav-item"
+                disabled={item.disabled}
+                aria-current={route === item.id ? 'page' : undefined}
+                onClick={() => setRoute(item.id)}
+              >
+                <Icon size={18} />
+                <span>{item.shortLabel}</span>
+              </button>
+            );
+          })}
         </nav>
       )}
     </div>

@@ -55,7 +55,7 @@ export class SpatialWorkerPool {
       this.drainQueue();
     });
 
-    worker.on('error', (err) => {
+    worker.on('error', (err: unknown) => {
       const job = slot.currentJob;
       slot.busy = false;
       slot.currentJob = null;
@@ -66,7 +66,7 @@ export class SpatialWorkerPool {
       this.replaceSlot(slot);
     });
 
-    worker.on('exit', (code) => {
+    worker.on('exit', (code: number) => {
       if (this.closed) return;
       if (code !== 0) {
         const job = slot.currentJob;

@@ -50,6 +50,17 @@ export function mapPosterUrl(mapId: MapId): string {
   return assetUrl(`地图官方/${mapId}.webp`);
 }
 
+const AGENT_AVATAR_OVERRIDES: Record<string, string> = {
+  'K/O': 'KO.png',
+  '壹决': '壹决.jpg',
+  '幻棱': '幻棱.jpg',
+};
+
+export function agentAvatarUrl(agentName: string): string {
+  const file = AGENT_AVATAR_OVERRIDES[agentName] ?? `${agentName}.png`;
+  return assetUrl(`英雄头像/${file}`);
+}
+
 async function request<T>(
   method: string,
   path: string,

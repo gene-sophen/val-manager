@@ -495,3 +495,88 @@ export function computeReplaySnapshot(
     caption,
   };
 }
+
+export interface RoundFlashHighlight {
+  headline: string;
+  matchupLabel: string;
+  matchupTone: 'good' | 'bad' | 'neutral';
+  chips: Array<{ text: string; tone: 'good' | 'bad' | 'gold' | 'cyan' | 'neutral' }>;
+}
+
+/**
+ * Distills any round (including fast summary advance) into scannable live broadcast chips:
+ * tactic counter, opening kill, multi-kill, headshots, spike plant/defuse, star moments, and thrifty wins.
+ */
+export function extractRoundFlash(frame: RoundFrameSummary): RoundFlashHighlight {
+  const events = frame.events ?? [];
+  const chips: Array<{ text: string; tone: 'good' | 'bad' | 'gold' | 'cyan' | 'neutral' }> = [];
+
+  const matchupTone: 'good' | 'bad' | 'neutral' =
+    frame.tacticMatchup > 0 ? 'good' : frame.tacticMatchup < 0 ? 'bad' : 'neutral';
+  const matchupLabel =
+    frame.tacticMatchup > 0
+      ? `${frame.homeTacticName} 克制 ${frame.awayTacticName}`
+      : frame.tacticMatchup < 0
+        ? `${frame.homeTacticName} 被克 ${frame.awayTacticName}`
+        : `${frame.homeTacticName} vs ${frame.awayTacticName}`;
+
+  if (frame.timeoutActive) chips.push({ text: '暂停爆发', tone: 'good' });
+  if (frame.thrifty) chips.push({ text: '经济翻盘', tone: 'gold' });
+  if (frame.keyRoundTag) chips.push({ text: frame.keyRoundTag, tone: 'gold' });
+
+  let firstKill: { killer: string; headshot: boolean; isHome: boolean } | null = null;
+  let headshots = 0;
+  let plantSite: string | null = null;
+  let defused = false;
+  let starMoment: string | null = null;
+  const killCounts = new Map<string, number>();
+
+  for (const ev of events) {
+    if (ev.type === 'kill') {
+      const killer = String(ev.killer ?? '');
+      const isHome = ev.side === frame.homeSide;
+      if (!firstKill && killer) {
+        firstKill = { killer, headshot: Boolean(ev.headshot), isHome };
+      }
+      if (ev.headshot) headshots++;
+      if (killer && killer !== '区域技能') {
+        killCounts.set(killer, (killCounts.get(killer) ?? 0) + 1);
+      }
+    } else if (ev.type === 'plant') {
+      plantSite = String(ev.site ?? 'A');
+    } else if (ev.type === 'defuse') {
+      defused = true;
+    } else if (ev.type === 'star_moment' && !starMoment) {
+      starMoment = `${ev.unit ?? ''}${ev.name ? `·${ev.name}` : '明星时刻'}`;
+    }
+  }
+
+  if (firstKill) {
+    chips.push({
+      text: `首杀 ${firstKill.killer}${firstKill.headshot ? '(爆头)' : ''}`,
+      tone: firstKill.isHome ? 'good' : 'bad',
+    });
+  }
+
+  let topKiller: [string, number] | null = null;
+  for (const entry of killCounts.entries()) {
+    if (entry[1] >= 3 && (!topKiller || entry[1] > topKiller[1])) topKiller = entry;
+  }
+  if (topKiller) {
+    chips.push({ text: `${topKiller[0]} ${topKiller[1]}杀`, tone: 'cyan' });
+  } else if (headshots >= 2) {
+    chips.push({ text: `爆头 ×${headshots}`, tone: 'neutral' });
+  }
+
+  if (defused) chips.push({ text: '成功拆包', tone: 'good' });
+  else if (plantSite) chips.push({ text: `${plantSite}点下包`, tone: 'gold' });
+
+  if (starMoment) chips.push({ text: `★ ${starMoment}`, tone: 'cyan' });
+
+  return {
+    headline: `第 ${frame.round} 分 · ${frame.homeWon ? '我方胜' : '对手胜'} · ${frame.summary}`,
+    matchupLabel,
+    matchupTone,
+    chips: chips.slice(0, 5),
+  };
+}

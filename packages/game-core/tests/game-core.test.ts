@@ -16,6 +16,7 @@ import {
   buildAiTeamRoster,
   buildMapReview,
   chooseSmartAiSide,
+  CN_CLUB_STARTING_PROFILES,
   createInitialCareer,
   createMapVeto,
   drawStageDynamicEvent,
@@ -272,4 +273,24 @@ test('legacy v0.26 PWA JSON backup migrates cleanly into CareerProfile', () => {
   assert.equal(imported.importedHonorsCount, 1);
   assert.equal(imported.importedSeasonsCount, 1);
   assert.ok(imported.warnings.length === 1);
+});
+
+test('all 12 CN clubs have distinct non-flat team, coach, tactic, and 9-map starting profiles', () => {
+  const profiles = Object.values(CN_CLUB_STARTING_PROFILES);
+  assert.equal(profiles.length, 12);
+
+  const coachTriples = new Set<string>();
+  const teamTriples = new Set<string>();
+  for (const p of profiles) {
+    const scores = Object.values(p.mapKnowledge);
+    const min = Math.min(...scores);
+    const max = Math.max(...scores);
+    assert.ok(max - min >= 25, `${p.clubId} map spread too flat: ${min}..${max}`);
+    assert.ok(max >= 66 && max <= 72, `${p.clubId} strong map out of expected starting range: ${max}`);
+    assert.ok(min >= 35 && min <= 44, `${p.clubId} weak map out of expected starting range: ${min}`);
+    coachTriples.add(`${p.coach.战术}/${p.coach.临场}/${p.coach.声望}`);
+    teamTriples.add(`${p.team.羁绊}/${p.team.状态}/${p.team.熟练}`);
+  }
+  assert.ok(coachTriples.size >= 10, 'clubs should have clearly distinct coach baselines');
+  assert.ok(teamTriples.size >= 10, 'clubs should have clearly distinct team baselines');
 });

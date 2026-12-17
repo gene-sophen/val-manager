@@ -133,8 +133,8 @@ export const MAPS_META: Record<MapId, MapMeta> = {
   },
   summit: {
     id: 'summit',
-    name: '盐海矿镇',
-    enName: 'Corrode',
+    name: '天枢云巅',
+    enName: 'Summit',
     sites: 2,
     attackBaseline: 0.50,
     sideBiasLabel: '均衡',

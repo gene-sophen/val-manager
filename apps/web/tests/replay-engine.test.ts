@@ -4,6 +4,7 @@ import {
   buildRoundCommentary,
   buildTimelineMarkers,
   computeReplaySnapshot,
+  extractRoundFlash,
 } from '../src/spectator/replay-engine.ts';
 import type { RoundFrameSummary } from '../src/types.ts';
 
@@ -76,4 +77,12 @@ test('replay interpolator smoothly interpolates unit coordinates, smokes, tracer
 test('timeline marker grouping keeps distinct events separated at 4.5% threshold', () => {
   const markers = buildTimelineMarkers(SAMPLE_FRAME, 4.5);
   assert.equal(markers.length, 3); // kill @ 10.5s, plant @ 20s, round_end @ 50s
+});
+
+test('extractRoundFlash distills tactic counter, opening headshot kill, and spike plant chips', () => {
+  const flash = extractRoundFlash(SAMPLE_FRAME);
+  assert.equal(flash.matchupTone, 'good');
+  assert.ok(flash.matchupLabel.includes('克制'));
+  assert.ok(flash.chips.some((c) => c.text.includes('首杀 ZmjjKK') && c.text.includes('爆头')));
+  assert.ok(flash.chips.some((c) => c.text.includes('A点下包')));
 });

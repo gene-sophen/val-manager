@@ -114,7 +114,16 @@ export interface MapMeta {
 
 export interface CatalogResponse {
   rulesVersion: string;
-  clubs: Array<{ id: string; name: string; kickoffSeed: number; bye: boolean }>;
+  clubs: Array<{
+    id: string;
+    name: string;
+    kickoffSeed: number;
+    bye: boolean;
+    styleTag: string;
+    initialTeam: { 羁绊: number; 状态: number; 熟练: number };
+    initialCoach: { 战术: number; 临场: number; 声望: number };
+    strongMaps: [MapId, MapId];
+  }>;
   maps: Record<MapId, MapMeta>;
   agents: string[];
   stages: Array<{ index: number; id: string; name: string; isInternational: boolean; isMasters: boolean }>;
@@ -316,4 +325,11 @@ export const ROLE_LABELS: Record<AgentRole, string> = {
   controller: '控场',
   initiator: '先锋',
   sentinel: '哨位',
+};
+
+export const AGENT_ROLES: Record<AgentRole, readonly string[]> = {
+  duelist: ['捷风', '雷兹', '霓虹', '壹决', '不死鸟', '夜露', '芮娜'],
+  controller: ['幽影', '炼狱', '蝰蛇', '星礈', '哈泊', '暮蝶'],
+  initiator: ['猎枭', '铁臂', '斯凯', 'K/O', '盖可', '黑梦', '钛狐', '禁灭'],
+  sentinel: ['零', '奇乐', '尚勃勒', '贤者', '钢锁', '薇丝', '幻棱', '迷核'],
 };

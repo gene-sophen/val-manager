@@ -100,6 +100,11 @@ test('full E2E campaign: guest -> bind -> draft -> prep + idempotency -> BO3 spa
     // 4. Draft pack switching preserves selections independently
     const pack0 = started.body.starterPacks[0];
     const pack1 = started.body.starterPacks[1];
+    assert.deepEqual(started.body.draftLineupsByPack, { '0': [], '1': [], '2': [] });
+    // EDG starts with differentiated club DNA (not flat 50s across maps/coach/team!)
+    const edgMapScores = Object.values(started.body.mapKnowledge) as number[];
+    assert.ok(Math.max(...edgMapScores) >= 66 && Math.min(...edgMapScores) <= 44);
+    assert.notEqual(started.body.coach.临场, 50);
     const save0 = await api(app, 'PUT', `/api/seasons/${seasonId}/draft`, {
       token,
       body: { packIndex: 0, cardIds: pack0.recommendedLineupIds },

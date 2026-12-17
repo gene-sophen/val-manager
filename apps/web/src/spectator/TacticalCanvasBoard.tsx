@@ -14,6 +14,7 @@ interface TacticalCanvasBoardProps {
   frame: RoundFrameSummary;
   autoPlayOnLoad?: boolean;
   onSnapshotChange?: (snap: ReplaySnapshot) => void;
+  onPlaybackComplete?: () => void;
 }
 
 const SPEEDS = [0.5, 1, 2, 4] as const;
@@ -23,6 +24,7 @@ export function TacticalCanvasBoard({
   frame,
   autoPlayOnLoad = true,
   onSnapshotChange,
+  onPlaybackComplete,
 }: TacticalCanvasBoardProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const mapImgRef = useRef<HTMLImageElement | null>(null);
@@ -30,6 +32,9 @@ export function TacticalCanvasBoard({
   const timeRef = useRef<number>(autoPlayOnLoad ? 0 : frame.ticks);
   const prevSfxTimeRef = useRef<number>(autoPlayOnLoad ? 0 : frame.ticks);
   const playingRef = useRef<boolean>(autoPlayOnLoad);
+  const completedNotifiedRef = useRef<boolean>(!autoPlayOnLoad);
+  const onCompleteRef = useRef(onPlaybackComplete);
+  onCompleteRef.current = onPlaybackComplete;
 
   const [playing, setPlaying] = useState<boolean>(autoPlayOnLoad);
   const [speed, setSpeed] = useState<number>(2);
@@ -46,6 +51,7 @@ export function TacticalCanvasBoard({
     timeRef.current = startT;
     prevSfxTimeRef.current = startT;
     playingRef.current = autoPlayOnLoad;
+    completedNotifiedRef.current = !autoPlayOnLoad;
     cameraRef.current = { cx: 480, cy: 480, zoom: 1 };
     setPlaying(autoPlayOnLoad);
     setDisplayTime(startT);
@@ -94,6 +100,10 @@ export function TacticalCanvasBoard({
         if (nextT >= frame.ticks) {
           playingRef.current = false;
           setPlaying(false);
+          if (!completedNotifiedRef.current) {
+            completedNotifiedRef.current = true;
+            onCompleteRef.current?.();
+          }
         }
       }
 
@@ -398,8 +408,8 @@ export function TacticalCanvasBoard({
 
   return (
     <div className="stack" style={{ gap: 10 }}>
-      {/* Canvas Stage + Floating Top-Right Kill Feed */}
-      <div className="canvas-stage">
+      {/* Constant-Height Arena Stage + Floating Top-Right Kill Feed */}
+      <div className="arena-stage-fixed">
         <canvas ref={canvasRef} className="tactical-canvas" aria-label={`${mapMeta.name} 2D 战术回放`} />
 
         {/* Top-left Spike / Objective pill */}
@@ -445,40 +455,55 @@ export function TacticalCanvasBoard({
         )}
       </div>
 
-      {/* Live Commentary Subtitle Strip */}
-      <div className="card-subtle row-between" style={{ padding: '8px 12px', background: '#FFFFFF' }}>
-        <span style={{ fontSize: 13, fontWeight: 800, color: 'var(--ink)' }}>{currentSnap.caption}</span>
-        {frame.thrifty && <span className="badge badge-amber">THRIFTY 经济翻盘</span>}
-      </div>
+      {/* Compact Live Caption + Playback Controls + Fixed <4.5% Marker Timeline */}
+      <div className="card-subtle stack" style={{ gap: 6, padding: '7px 10px', background: '#FFFFFF' }}>
+        <div className="row-between" style={{ gap: 6 }}>
+          <span
+            style={{
+              fontSize: 12,
+              fontWeight: 800,
+              color: 'var(--ink)',
+              whiteSpace: 'nowrap',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              flex: 1,
+            }}
+          >
+            {currentSnap.caption}
+          </span>
+          <span className="num" style={{ fontSize: 11, fontWeight: 800, color: 'var(--ink-muted)', flexShrink: 0 }}>
+            {displayTime.toFixed(1)}s / {frame.ticks.toFixed(1)}s
+          </span>
+        </div>
 
-      {/* Tactile Playback Controls + Fixed <4.5% Marker Timeline */}
-      <div className="card-subtle stack" style={{ gap: 8, background: '#FFFFFF' }}>
-        <div className="row-between">
-          <div className="row" style={{ gap: 6 }}>
-            <button type="button" className="btn btn-primary btn-sm" onClick={togglePlay}>
+        <div className="row-between" style={{ gap: 6 }}>
+          <div className="row" style={{ gap: 5 }}>
+            <button type="button" className="btn btn-primary btn-sm" style={{ minHeight: 30, padding: '0 10px' }} onClick={togglePlay}>
               {playing ? '⏸ 暂停' : displayTime >= frame.ticks ? '↻ 重播' : '▶ 播放'}
             </button>
-            <div className="segmented">
+            <div className="segmented" style={{ padding: 2 }}>
               {SPEEDS.map((sp) => (
-                <button key={sp} type="button" aria-pressed={speed === sp} onClick={() => setSpeed(sp)}>
+                <button
+                  key={sp}
+                  type="button"
+                  style={{ padding: '4px 8px', fontSize: 12 }}
+                  aria-pressed={speed === sp}
+                  onClick={() => setSpeed(sp)}
+                >
                   {sp}×
                 </button>
               ))}
             </div>
           </div>
 
-          <div className="row" style={{ gap: 6 }}>
-            <button
-              type="button"
-              className={`btn btn-sm ${followCam ? 'btn-primary' : ''}`}
-              onClick={() => setFollowCam((v) => !v)}
-            >
-              {followCam ? '跟随交火' : '全图视角'}
-            </button>
-            <span className="num" style={{ fontSize: 12, fontWeight: 800, color: 'var(--ink-muted)' }}>
-              {displayTime.toFixed(1)}s / {frame.ticks.toFixed(1)}s
-            </span>
-          </div>
+          <button
+            type="button"
+            className={`btn btn-sm ${followCam ? 'btn-primary' : ''}`}
+            style={{ minHeight: 30, padding: '0 8px' }}
+            onClick={() => setFollowCam((v) => !v)}
+          >
+            {followCam ? '跟随交火' : '全图'}
+          </button>
         </div>
 
         {/* Timeline Scrubber with Distinct Event Markers */}

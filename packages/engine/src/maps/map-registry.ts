@@ -4,6 +4,8 @@ import { MAP_IDS, type MapId } from '@val-manager/shared';
 import { OptimizedGeometryV2, distance2D, type Point2D } from '../geometry.ts';
 import { PREBAKED_DIR, prebakeMap, type MapEdge, type MapPost, type PrebakedMapArtifact } from './prebake.ts';
 
+export type { MapEdge, MapPost, PrebakedMapArtifact };
+
 export interface LoadedMap {
   readonly id: MapId;
   readonly data: PrebakedMapArtifact;

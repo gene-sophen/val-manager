@@ -1,22 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { cardPortraitUrl } from '../api';
 import { sfx } from '../audio/sfx';
+import { IconInfo, IconSparkle } from '../components/Icons';
 import { PlayerCardView, type CardRevealState } from '../components/PlayerCard';
-import { ROLE_LABELS, type AgentRole, type PlayerCard, type SeasonView } from '../types';
+import { PlayerDetailSheet } from '../components/PlayerDetailSheet';
+import { AGENT_ROLES, ROLE_LABELS, type AgentRole, type PlayerCard, type SeasonView } from '../types';
 import { computeWaveRevealSchedule } from '../utils/pack-reveal';
-
-const ROLE_AGENTS: Record<AgentRole, string[]> = {
-  duelist: ['捷风', '雷兹', '霓虹', '壹决', '不死鸟', '夜露', '芮娜'],
-  controller: ['幽影', '炼狱', '蝰蛇', '星礈', '哈泊', '暮蝶'],
-  initiator: ['猎枭', '铁臂', '斯凯', 'K/O', '盖可', '黑梦', '钛狐', '禁灭'],
-  sentinel: ['零', '奇乐', '尚勃勒', '贤者', '钢锁', '薇丝', '幻棱', '迷核'],
-};
 
 function getRolesOfSquad(cards: PlayerCard[]): Set<AgentRole> {
   const out = new Set<AgentRole>();
   for (const c of cards) {
     for (const a of c.agents) {
-      for (const role of Object.keys(ROLE_AGENTS) as AgentRole[]) {
-        if (ROLE_AGENTS[role].includes(a)) out.add(role);
+      for (const role of Object.keys(AGENT_ROLES) as AgentRole[]) {
+        if (AGENT_ROLES[role].includes(a)) out.add(role);
       }
     }
   }
@@ -39,14 +35,31 @@ export function RosterWorkbench({
   onConfirmTransfer,
 }: RosterWorkbenchProps) {
   const [packIdx, setPackIdx] = useState<number>(0);
-  const [openedPacks, setOpenedPacks] = useState<Record<number, boolean>>({ 0: false, 1: false, 2: false });
-  const [localDrafts, setLocalDrafts] = useState<Record<number, string[]>>(() => ({
-    0: season.draftLineupsByPack?.['0'] ?? season.starterPacks?.[0]?.recommendedLineupIds ?? [],
-    1: season.draftLineupsByPack?.['1'] ?? season.starterPacks?.[1]?.recommendedLineupIds ?? [],
-    2: season.draftLineupsByPack?.['2'] ?? season.starterPacks?.[2]?.recommendedLineupIds ?? [],
+  // Only treat packs with saved drafts from a previous session as already opened; brand-new packs stay unopened & spoiler-free!
+  const [openedPacks, setOpenedPacks] = useState<Record<number, boolean>>(() => ({
+    0: Boolean(season.draftLineupsByPack?.['0']?.length),
+    1: Boolean(season.draftLineupsByPack?.['1']?.length),
+    2: Boolean(season.draftLineupsByPack?.['2']?.length),
   }));
+  const [localDrafts, setLocalDrafts] = useState<Record<number, string[]>>(() => ({
+    0: season.draftLineupsByPack?.['0'] ?? [],
+    1: season.draftLineupsByPack?.['1'] ?? [],
+    2: season.draftLineupsByPack?.['2'] ?? [],
+  }));
+  const [inspectedCard, setInspectedCard] = useState<PlayerCard | null>(null);
+  const [detailSheetCard, setDetailSheetCard] = useState<PlayerCard | null>(null);
   const [compareCards, setCompareCards] = useState<PlayerCard[]>([]);
-  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>({});
+  const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {};
+    if (season.starterPacks) {
+      for (let i = 0; i < season.starterPacks.length; i++) {
+        if (season.draftLineupsByPack?.[String(i)]?.length) {
+          for (const c of season.starterPacks[i]!.cards) init[c.cardId] = true;
+        }
+      }
+    }
+    return init;
+  });
   const [justRevealedIds, setJustRevealedIds] = useState<Record<string, boolean>>({});
   const [waveActive, setWaveActive] = useState<boolean>(false);
   const revealTimersRef = useRef<number[]>([]);
@@ -94,7 +107,7 @@ export function RosterWorkbench({
           delete next[step.cardId];
           return next;
         });
-      }, step.delayMs + (step.tier === '钻' ? 950 : step.tier === '金' ? 750 : 420));
+      }, step.delayMs + (step.tier === '钻' ? 900 : step.tier === '金' ? 700 : 380));
       revealTimersRef.current.push(t1, t2);
     }
 
@@ -117,10 +130,11 @@ export function RosterWorkbench({
     });
   };
 
-  // ==================== MODE A: STARTER DRAFT ====================
+  // ==================== MODE A: STARTER DRAFT (Single-Screen 5×2 Tray!) ====================
   if (season.status === 'drafting' && season.starterPacks) {
     const activePack = season.starterPacks[packIdx]!;
-    const selectedIds = localDrafts[packIdx] ?? [];
+    const isPackOpened = Boolean(openedPacks[packIdx]);
+    const selectedIds = isPackOpened ? (localDrafts[packIdx] ?? []) : [];
     const selectedCards = selectedIds
       .map((id) => activePack.cards.find((c) => c.cardId === id))
       .filter(Boolean) as PlayerCard[];
@@ -128,9 +142,15 @@ export function RosterWorkbench({
     const importCount = selectedCards.filter((c) => c.region !== 'CN').length;
     const roles = getRolesOfSquad(selectedCards);
     const hasDupPlayer = new Set(selectedCards.map((c) => c.playerId)).size !== selectedCards.length;
-    const canConfirm = selectedCards.length === 5 && importCount <= 2 && !hasDupPlayer;
+    const canConfirm = isPackOpened && selectedCards.length === 5 && importCount <= 2 && !hasDupPlayer;
+
+    const previewCard =
+      inspectedCard && activePack.cards.some((c) => c.cardId === inspectedCard.cardId)
+        ? inspectedCard
+        : selectedCards[0] ?? activePack.cards[0] ?? null;
 
     const toggleCard = async (card: PlayerCard) => {
+      setInspectedCard(card);
       let next: string[];
       if (selectedIds.includes(card.cardId)) {
         next = selectedIds.filter((id) => id !== card.cardId);
@@ -153,28 +173,26 @@ export function RosterWorkbench({
 
     return (
       <div className="stack">
-        {/* Sticky 5-slot roster bar */}
-        <div className="sticky-slots-bar">
-          <div className="row-between">
-            <div className="row">
-              <strong style={{ fontSize: 15 }}>首发五人槽（{selectedCards.length}/5）</strong>
-              <span className={`badge ${importCount > 2 ? 'badge-red' : 'badge-amber'}`}>
-                外援 {importCount}/2
-              </span>
+        {/* Clean Non-Sticky 5-Slot Compact Header */}
+        <section className="sticky-slots-bar">
+          <div className="row-between" style={{ gap: 6 }}>
+            <div className="row" style={{ gap: 5 }}>
+              <strong style={{ fontSize: 14 }}>首发 {selectedCards.length}/5</strong>
+              <span className={`badge ${importCount > 2 ? 'badge-red' : 'badge-amber'}`}>外援 {importCount}/2</span>
               {(['duelist', 'controller', 'initiator', 'sentinel'] as AgentRole[]).map((r) => (
-                <span key={r} className={`badge ${roles.has(r) ? 'badge-green' : ''}`}>
-                  {ROLE_LABELS[r]}
+                <span key={r} className={`badge ${roles.has(r) ? 'badge-green' : ''}`} style={{ padding: '1px 6px' }}>
+                  {ROLE_LABELS[r].slice(0, 1)}
                 </span>
               ))}
             </div>
-            <div className="row">
+            <div className="row" style={{ gap: 6 }}>
               <button
                 type="button"
                 className="btn btn-sm"
                 onClick={applyRecommended}
                 disabled={busy || !openedPacks[packIdx]}
               >
-                一键推荐首发
+                推荐
               </button>
               <button
                 type="button"
@@ -182,7 +200,7 @@ export function RosterWorkbench({
                 disabled={busy || !canConfirm || !openedPacks[packIdx]}
                 onClick={() => onConfirmStarter(packIdx, selectedIds)}
               >
-                确认首发开赛
+                确认开赛
               </button>
             </div>
           </div>
@@ -195,33 +213,39 @@ export function RosterWorkbench({
                   key={slot}
                   type="button"
                   className={`slot-tile ${c ? 'filled' : ''}`}
-                  onClick={() => c && toggleCard(c)}
+                  style={{ minHeight: 42, padding: '3px 2px' }}
+                  onClick={() => c && setDetailSheetCard(c)}
                 >
                   {c ? (
                     <>
-                      <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>
+                      <span style={{ fontSize: 11, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>
                         {c.name}
                       </span>
-                      <span className="num" style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                        {c.tier} {c.rating} {c.region !== 'CN' ? `· ${c.region}` : ''}
+                      <span className="num" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
+                        {c.tier}{c.rating}
                       </span>
                     </>
                   ) : (
-                    <span>空位 {slot + 1}</span>
+                    <span style={{ fontSize: 11 }}>{isPackOpened ? `空 ${slot + 1}` : '待开包'}</span>
                   )}
                 </button>
               );
             })}
           </div>
           {importCount > 2 && (
-            <div style={{ marginTop: 6, color: 'var(--red-lip)', fontSize: 12, fontWeight: 800 }}>
-              超出 2027 赛制外援上限（最多 2 名海外选手），请换下 1 名外援后再确认。
+            <div style={{ marginTop: 5, color: 'var(--red-lip)', fontSize: 12, fontWeight: 800 }}>
+              外援上限 2 名，请点卡片换下 1 名外援
             </div>
           )}
-        </div>
+          {isPackOpened && selectedCards.length === 0 && !waveActive && (
+            <div style={{ marginTop: 5, color: 'var(--ink-muted)', fontSize: 12, fontWeight: 700, textAlign: 'center' }}>
+              点下方卡片挑 5 名首发，或点右上「推荐」一键配阵
+            </div>
+          )}
+        </section>
 
-        {/* Pack Tabs (each remembers its own selection!) */}
-        <div className="row-between">
+        {/* Pack Switcher Row */}
+        <div className="row-between" style={{ gap: 6 }}>
           <div className="segmented" role="tablist">
             {[0, 1, 2].map((i) => {
               const p = season.starterPacks![i]!;
@@ -232,13 +256,13 @@ export function RosterWorkbench({
                   aria-pressed={packIdx === i}
                   onClick={() => setPackIdx(i)}
                 >
-                  卡包 {i + 1}
-                  {openedPacks[i] ? ` (${p.diamondCount ? `${p.diamondCount}钻` : `${p.goldCount}金`})` : ' · 未开'}
+                  包 {i + 1}
+                  {openedPacks[i] ? (p.diamondCount ? `·${p.diamondCount}钻` : `·${p.goldCount}金`) : ''}
                 </button>
               );
             })}
           </div>
-          {!Object.values(openedPacks).every(Boolean) && (
+          {!Object.values(openedPacks).every(Boolean) ? (
             <button
               type="button"
               className="btn btn-sm"
@@ -249,68 +273,52 @@ export function RosterWorkbench({
                 sfx.playCardFlip(allCards.some((c) => c.tier === '钻') ? '钻' : '金');
               }}
             >
-              全部三包一键揭晓
+              三包全开
             </button>
+          ) : waveActive ? (
+            <button type="button" className="btn btn-sm" onClick={() => revealAllInstant(activePack.cards)}>
+              跳过动画
+            </button>
+          ) : (
+            <div className="row" style={{ gap: 4 }}>
+              <span className="badge badge-blue">CN {activePack.cnCount}</span>
+              <span className="badge badge-amber">外 {activePack.importCount}</span>
+            </div>
           )}
         </div>
 
-        {/* Single-screen 10-card pack reveal */}
+        {/* Single-Screen 5×2 Ten-Card Pack Tray */}
         {!openedPacks[packIdx] ? (
-          <section className="card" style={{ textAlign: 'center', padding: '42px 20px' }}>
-            <h2 style={{ margin: '0 0 8px', fontSize: 22, fontWeight: 900 }}>2027 全球混池启动包 #{packIdx + 1}</h2>
-            <p style={{ margin: '0 0 20px', color: 'var(--ink-secondary)' }}>
-              包含 10 张选手卡（CN 约 75% / 海外约 25%），点击一次十张同屏波浪揭晓。
-            </p>
+          <section className="card stack" style={{ alignItems: 'center', textAlign: 'center', padding: '32px 16px' }}>
+            <IconSparkle size={28} style={{ color: 'var(--blue)' }} />
+            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 900 }}>全球混池启动包 #{packIdx + 1}</h2>
+            <span style={{ fontSize: 13, color: 'var(--ink-muted)' }}>10 张同屏波浪揭晓 · 切换卡包自动保留阵容</span>
             <button
               type="button"
               className="btn btn-primary"
-              style={{ minWidth: 220 }}
+              style={{ minWidth: 200, marginTop: 4 }}
               onClick={() => {
                 setOpenedPacks((prev) => ({ ...prev, [packIdx]: true }));
                 startWaveReveal(activePack.cards);
               }}
             >
-              开启本包（十连同屏揭晓）
+              开启本包（十连揭晓）
             </button>
           </section>
         ) : (
-          <section className="stack">
-            <div className="row-between">
-              <div className="row">
-                <span className="badge badge-blue">CN {activePack.cnCount} 张</span>
-                <span className="badge badge-amber">外援 {activePack.importCount} 张</span>
-                {activePack.diamondCount > 0 && <span className="badge badge-cyan">钻卡 {activePack.diamondCount}</span>}
-                {activePack.goldCount > 0 && <span className="badge badge-amber">金卡 {activePack.goldCount}</span>}
-              </div>
-              <div className="row" style={{ gap: 8 }}>
-                {waveActive && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => revealAllInstant(activePack.cards)}
-                  >
-                    跳过揭晓动画
-                  </button>
-                )}
-                <span style={{ fontSize: 12, color: 'var(--ink-muted)', fontWeight: 700 }}>
-                  切换卡包会自动保留你的已选阵容
-                </span>
-              </div>
-            </div>
-
-            <div className="card-grid-5">
+          <>
+            <div className="card-grid-compact-5">
               {activePack.cards.map((card) => {
                 const isSelected = selectedIds.includes(card.cardId);
-                const blockedBySamePlayer =
-                  !isSelected && selectedCards.some((c) => c.playerId === card.playerId);
+                const blockedBySamePlayer = !isSelected && selectedCards.some((c) => c.playerId === card.playerId);
                 const rState = getRevealState(card.cardId);
                 return (
                   <PlayerCardView
                     key={card.cardId}
                     card={card}
                     selected={isSelected}
+                    inspected={previewCard?.cardId === card.cardId}
                     dimmed={blockedBySamePlayer}
-                    badgeText={isSelected ? '已选' : undefined}
                     revealState={rState}
                     onClick={() => {
                       if (rState === 'hidden') {
@@ -319,42 +327,81 @@ export function RosterWorkbench({
                       }
                       void toggleCard(card);
                     }}
-                    onCompare={toggleCompare}
                   />
                 );
               })}
             </div>
-          </section>
+
+            {/* Compact Active Card Inspector Bar (Layer 1 -> Layer 2 Detail Sheet!) */}
+            {previewCard && revealedIds[previewCard.cardId] && (
+              <div className="card-inspector-bar">
+                <div className="row" style={{ gap: 8, minWidth: 0, flex: 1, flexWrap: 'nowrap' }}>
+                  <div className="inspector-avatar">
+                    <img src={cardPortraitUrl(previewCard)} alt={previewCard.name} />
+                  </div>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="row" style={{ gap: 5, flexWrap: 'nowrap' }}>
+                      <strong style={{ fontSize: 14, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {previewCard.name}
+                      </strong>
+                      <span className={`tier-chip tier-${previewCard.tier}`} style={{ fontSize: 11 }}>
+                        {previewCard.tier} {previewCard.rating}
+                      </span>
+                      {previewCard.igl && <span className="badge badge-cyan" style={{ fontSize: 11 }}>IGL</span>}
+                    </div>
+                    <div className="num" style={{ fontSize: 12, color: 'var(--ink-secondary)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      枪{previewCard.AIM} 协{previewCard.SYN} 意{previewCard.SEN} · {previewCard.agents.slice(0, 2).join('/')}
+                      {previewCard.moment ? ` · ★${previewCard.moment}` : previewCard.trait ? ` · ◆${previewCard.trait}` : ''}
+                    </div>
+                  </div>
+                </div>
+                <div className="row" style={{ gap: 5, flexShrink: 0, flexWrap: 'nowrap' }}>
+                  <button type="button" className="btn btn-sm" onClick={() => setDetailSheetCard(previewCard)}>
+                    <IconInfo size={14} /> 详情
+                  </button>
+                  <button type="button" className="btn btn-sm" onClick={() => toggleCompare(previewCard)}>
+                    对比
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
         )}
 
-        {/* Dual-card comparison drawer */}
+        {/* Dual-Card Comparison Sheet Bar */}
         {compareCards.length > 0 && (
-          <section className="card">
-            <div className="section-title">
-              <span>双卡对比（{compareCards.length}/2）</span>
+          <section className="card stack" style={{ gap: 8 }}>
+            <div className="row-between">
+              <strong style={{ fontSize: 13 }}>双卡对比（{compareCards.length}/2）</strong>
               <button type="button" className="btn btn-sm" onClick={() => setCompareCards([])}>
-                清空对比
+                清空
               </button>
             </div>
-            <div className="two-col equal">
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 8 }}>
               {compareCards.map((c) => (
-                <div key={c.cardId} className="card-subtle stack" style={{ gap: 6 }}>
-                  <div className="row-between">
-                    <strong>{c.name}</strong>
-                    <span className={`tier-chip tier-${c.tier}`}>{c.tier} {c.rating}</span>
+                <div key={c.cardId} className="card-subtle stack" style={{ gap: 4, padding: 8 }}>
+                  <div className="row-between" style={{ gap: 4 }}>
+                    <strong style={{ fontSize: 13 }}>{c.name}</strong>
+                    <span className={`tier-chip tier-${c.tier}`} style={{ fontSize: 11 }}>{c.tier}{c.rating}</span>
                   </div>
-                  <div className="num" style={{ fontSize: 13 }}>
-                    枪法 {c.AIM} / 协同 {c.SYN} / 意识 {c.SEN}（{c.region} · {c.team}）
-                  </div>
-                  <div style={{ fontSize: 13, color: 'var(--ink-secondary)' }}>
-                    特工池：{c.agents.join('、')}
-                  </div>
-                  {c.moment && <div className="badge badge-cyan">明星时刻：{c.moment}</div>}
-                  {c.trait && <div className="badge badge-amber">特性：{c.trait}</div>}
+                  <div className="num" style={{ fontSize: 12 }}>枪{c.AIM} / 协{c.SYN} / 意{c.SEN}</div>
+                  <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>{c.agents.join('·')}</div>
                 </div>
               ))}
             </div>
           </section>
+        )}
+
+        {detailSheetCard && (
+          <PlayerDetailSheet
+            card={detailSheetCard}
+            selected={selectedIds.includes(detailSheetCard.cardId)}
+            primaryActionLabel={selectedIds.includes(detailSheetCard.cardId) ? '移出首发' : `加入首发 (${selectedCards.length}/5)`}
+            primaryActionDisabled={!selectedIds.includes(detailSheetCard.cardId) && selectedCards.length >= 5}
+            onPrimaryAction={() => void toggleCard(detailSheetCard)}
+            onCompare={toggleCompare}
+            onClose={() => setDetailSheetCard(null)}
+          />
         )}
       </div>
     );
@@ -375,21 +422,24 @@ export function RosterWorkbench({
       next[slotIdx] = incomingCandidate;
       setTransferRoster(next);
       setIncomingCandidate(null);
+      sfx.playUiTap();
     };
 
     return (
       <div className="stack">
-        <div className="sticky-slots-bar">
-          <div className="row-between">
-            <div className="row">
-              <strong>转会补强 · 当前五人槽</strong>
+        <section className="sticky-slots-bar">
+          <div className="row-between" style={{ gap: 6 }}>
+            <div className="row" style={{ gap: 5 }}>
+              <strong style={{ fontSize: 14 }}>转会阵容</strong>
               <span className={`badge ${importCount > 2 ? 'badge-red' : 'badge-amber'}`}>外援 {importCount}/2</span>
-              <span className="badge badge-blue">保留旧将 {retainedCount}/5</span>
+              <span className="badge badge-blue">留队 {retainedCount}/5</span>
               {(['duelist', 'controller', 'initiator', 'sentinel'] as AgentRole[]).map((r) => (
-                <span key={r} className={`badge ${roles.has(r) ? 'badge-green' : ''}`}>{ROLE_LABELS[r]}</span>
+                <span key={r} className={`badge ${roles.has(r) ? 'badge-green' : ''}`} style={{ padding: '1px 6px' }}>
+                  {ROLE_LABELS[r].slice(0, 1)}
+                </span>
               ))}
             </div>
-            <div className="row">
+            <div className="row" style={{ gap: 6 }}>
               <button
                 type="button"
                 className="btn btn-sm"
@@ -398,7 +448,7 @@ export function RosterWorkbench({
                   setIncomingCandidate(null);
                 }}
               >
-                还原原阵
+                还原
               </button>
               <button
                 type="button"
@@ -406,7 +456,7 @@ export function RosterWorkbench({
                 disabled={busy || !valid}
                 onClick={() => onConfirmTransfer(transferRoster.map((c) => c.cardId))}
               >
-                确认转会名单
+                确认名单
               </button>
             </div>
           </div>
@@ -417,23 +467,25 @@ export function RosterWorkbench({
                 key={`${c.cardId}-${idx}`}
                 type="button"
                 className={`slot-tile filled ${incomingCandidate ? 'active-replace' : ''}`}
-                onClick={() => incomingCandidate && replaceSlot(idx)}
+                style={{ minHeight: 42, padding: '3px 2px' }}
+                onClick={() => (incomingCandidate ? replaceSlot(idx) : setDetailSheetCard(c))}
               >
-                <span>{c.name}</span>
-                <span className="num" style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                  {incomingCandidate ? '点此替换' : `${c.tier} ${c.rating}`}
+                <span style={{ fontSize: 11, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '100%' }}>
+                  {c.name}
+                </span>
+                <span className="num" style={{ fontSize: 10, color: 'var(--ink-muted)' }}>
+                  {incomingCandidate ? '点此替换' : `${c.tier}${c.rating}`}
                 </span>
               </button>
             ))}
           </div>
-        </div>
+        </section>
 
         {!transferOpened ? (
-          <section className="card" style={{ textAlign: 'center', padding: '40px 20px' }}>
-            <h2 style={{ margin: '0 0 8px' }}>大师赛转会补强包已送达</h2>
-            <p style={{ margin: '0 0 18px', color: 'var(--ink-secondary)' }}>
-              10 张高阶全球混池候选人，可替换 0–5 人（需满足外援 ≤2 名）。换人会按比例折算磨合度。
-            </p>
+          <section className="card stack" style={{ alignItems: 'center', textAlign: 'center', padding: '32px 16px' }}>
+            <IconSparkle size={28} style={{ color: 'var(--amber)' }} />
+            <h2 style={{ margin: 0, fontSize: 18 }}>大师赛转会补强包</h2>
+            <span style={{ fontSize: 13, color: 'var(--ink-muted)' }}>10 名高阶候选人 · 最多 2 名外援</span>
             <button
               type="button"
               className="btn btn-primary"
@@ -449,13 +501,13 @@ export function RosterWorkbench({
           <section className="stack">
             {waveActive && (
               <div className="row-between">
-                <span className="badge badge-blue">转会十连波浪揭晓中…</span>
+                <span className="badge badge-blue">揭晓中…</span>
                 <button type="button" className="btn btn-sm" onClick={() => revealAllInstant(pack.cards)}>
-                  跳过揭晓动画
+                  跳过动画
                 </button>
               </div>
             )}
-            <div className="card-grid-5">
+            <div className="card-grid-compact-5">
               {pack.cards.map((card) => {
                 const alreadyIn = transferRoster.some((r) => r.playerId === card.playerId);
                 const rState = getRevealState(card.cardId);
@@ -465,7 +517,7 @@ export function RosterWorkbench({
                     card={card}
                     selected={incomingCandidate?.cardId === card.cardId}
                     dimmed={alreadyIn}
-                    badgeText={alreadyIn ? '已在阵' : undefined}
+                    badgeText={alreadyIn ? '在阵' : undefined}
                     revealState={rState}
                     onClick={() => {
                       if (rState === 'hidden') {
@@ -475,6 +527,8 @@ export function RosterWorkbench({
                       if (!alreadyIn) {
                         sfx.playUiTap();
                         setIncomingCandidate(card);
+                      } else {
+                        setDetailSheetCard(card);
                       }
                     }}
                   />
@@ -484,36 +538,37 @@ export function RosterWorkbench({
           </section>
         )}
 
-        {/* Bottom quick-replace bar when candidate is chosen */}
         {incomingCandidate && (
           <div className="sheet-backdrop" onClick={() => setIncomingCandidate(null)}>
-            <div className="sheet-panel half-transparent" onClick={(e) => e.stopPropagation()}>
-              <div className="section-title">
-                <span>
-                  签约 {incomingCandidate.name}（{incomingCandidate.tier} {incomingCandidate.rating} · {incomingCandidate.region}）替换哪位首发？
-                </span>
+            <div className="sheet-panel half-transparent stack" onClick={(e) => e.stopPropagation()}>
+              <div className="row-between">
+                <strong style={{ fontSize: 15 }}>
+                  签约 {incomingCandidate.name}（{incomingCandidate.tier}{incomingCandidate.rating}）替换谁？
+                </strong>
                 <button type="button" className="btn btn-sm" onClick={() => setIncomingCandidate(null)}>
                   取消
                 </button>
               </div>
-              <div className="stack">
+              <div className="stack" style={{ gap: 6 }}>
                 {transferRoster.map((starter, idx) => {
                   const diff = incomingCandidate.rating - starter.rating;
-                  const nextImports = transferRoster.filter((c, i) => i !== idx && c.region !== 'CN').length + (incomingCandidate.region !== 'CN' ? 1 : 0);
+                  const nextImports =
+                    transferRoster.filter((c, i) => i !== idx && c.region !== 'CN').length +
+                    (incomingCandidate.region !== 'CN' ? 1 : 0);
                   return (
                     <button
                       key={starter.cardId}
                       type="button"
                       className="btn row-between"
-                      style={{ width: '100%', padding: '10px 14px' }}
+                      style={{ width: '100%', padding: '8px 12px' }}
                       disabled={nextImports > 2}
                       onClick={() => replaceSlot(idx)}
                     >
                       <span>
-                        替换 {starter.name}（{starter.tier} {starter.rating} · {starter.region}）
+                        替换 {starter.name}（{starter.tier}{starter.rating}）
                       </span>
                       <span className={`badge ${nextImports > 2 ? 'badge-red' : diff >= 0 ? 'badge-green' : 'badge-amber'}`}>
-                        {nextImports > 2 ? '超外援上限' : `总评 ${diff >= 0 ? `+${diff}` : diff} · 外援 ${nextImports}/2`}
+                        {nextImports > 2 ? '超外援' : `总评 ${diff >= 0 ? `+${diff}` : diff}`}
                       </span>
                     </button>
                   );
@@ -521,6 +576,10 @@ export function RosterWorkbench({
               </div>
             </div>
           </div>
+        )}
+
+        {detailSheetCard && (
+          <PlayerDetailSheet card={detailSheetCard} onClose={() => setDetailSheetCard(null)} />
         )}
       </div>
     );
@@ -532,41 +591,50 @@ export function RosterWorkbench({
 
   return (
     <div className="stack">
-      <section className="card">
-        <div className="row-between" style={{ marginBottom: 12 }}>
-          <div className="row">
-            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 900 }}>{season.clubId} 本赛年五人首发</h2>
+      <section className="card stack">
+        <div className="row-between" style={{ gap: 6 }}>
+          <div className="row" style={{ gap: 5 }}>
+            <strong style={{ fontSize: 15 }}>{season.clubId} 首发阵容</strong>
             <span className="badge badge-amber">外援 {activeImports}/2</span>
             {(['duelist', 'controller', 'initiator', 'sentinel'] as AgentRole[]).map((r) => (
-              <span key={r} className={`badge ${activeRoles.has(r) ? 'badge-green' : ''}`}>{ROLE_LABELS[r]}</span>
+              <span key={r} className={`badge ${activeRoles.has(r) ? 'badge-green' : ''}`} style={{ padding: '1px 6px' }}>
+                {ROLE_LABELS[r].slice(0, 1)}
+              </span>
             ))}
           </div>
-          <div className="row num">
+          <div className="row num" style={{ gap: 5 }}>
             <span className="badge badge-blue">羁绊 {Math.round(season.team.羁绊)}</span>
             <span className="badge badge-blue">熟练 {Math.round(season.team.熟练)}</span>
             <span className="badge badge-green">状态 {Math.round(season.team.状态)}</span>
           </div>
         </div>
 
-        <div className="card-grid-5">
+        <div className="card-grid-compact-5">
           {season.roster.map((card) => {
             const buff = season.seasonalBuffs?.[card.playerId];
-            const bonusTags = [];
-            if (buff?.aimBonus) bonusTags.push(`枪+${buff.aimBonus}`);
-            if (buff?.synBonus) bonusTags.push(`协+${buff.synBonus}`);
-            if (buff?.senBonus) bonusTags.push(`意+${buff.senBonus}`);
-            if (buff?.extraAgents?.length) bonusTags.push(`新:${buff.extraAgents.join('/')}`);
+            const hasBuff = Boolean(buff && (buff.aimBonus || buff.synBonus || buff.senBonus || buff.extraAgents.length));
             return (
               <PlayerCardView
                 key={card.cardId}
                 card={card}
-                badgeText={bonusTags.length ? bonusTags[0] : (card.playerId === season.iglPlayerId && !card.igl ? 'IGL' : undefined)}
-                onCompare={toggleCompare}
+                badgeText={hasBuff ? '训' : undefined}
+                onClick={() => setDetailSheetCard(card)}
               />
             );
           })}
         </div>
+        <span style={{ fontSize: 12, color: 'var(--ink-muted)', textAlign: 'center' }}>
+          点击任意队员查看完整三维、特工池与明星时刻
+        </span>
       </section>
+
+      {detailSheetCard && (
+        <PlayerDetailSheet
+          card={detailSheetCard}
+          seasonalBuff={season.seasonalBuffs?.[detailSheetCard.playerId]}
+          onClose={() => setDetailSheetCard(null)}
+        />
+      )}
     </div>
   );
 }

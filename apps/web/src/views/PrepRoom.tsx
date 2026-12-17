@@ -1,7 +1,12 @@
 import { useMemo, useState } from 'react';
-import { clubLogoUrl, mapPosterUrl } from '../api';
+import { agentAvatarUrl, cardPortraitUrl, clubLogoUrl, mapPosterUrl } from '../api';
+import { sfx } from '../audio/sfx';
+import { IconBack } from '../components/Icons';
 import { TacticalPriorityList } from '../components/TacticalPriorityList';
 import {
+  AGENT_ROLES,
+  ROLE_LABELS,
+  type AgentRole,
   type CatalogResponse,
   type MapId,
   type MatchView,
@@ -40,6 +45,7 @@ export function PrepRoom({
   const [tacticSide, setTacticSide] = useState<Side>('attack');
   const [editedSides, setEditedSides] = useState<{ attack: boolean; defense: boolean }>({ attack: false, defense: false });
   const [agentDrawerPlayerIdx, setAgentDrawerPlayerIdx] = useState<number | null>(null);
+  const [agentRoleFilter, setAgentRoleFilter] = useState<'all' | AgentRole>('all');
   const [agentQuery, setAgentQuery] = useState<string>('');
 
   const veto = match.vetoState;
@@ -49,23 +55,36 @@ export function PrepRoom({
 
   const currentPrep = match.mapPreps[activeMapIdx];
 
+  const drawerPlayer = agentDrawerPlayerIdx !== null ? season.roster[agentDrawerPlayerIdx] ?? null : null;
+  const drawerPool = useMemo(() => {
+    if (!drawerPlayer) return new Set<string>();
+    const extra = season.seasonalBuffs?.[drawerPlayer.playerId]?.extraAgents ?? [];
+    return new Set([...drawerPlayer.agents, ...extra]);
+  }, [drawerPlayer, season.seasonalBuffs]);
+
   const filteredAgents = useMemo(() => {
     const q = agentQuery.trim().toLowerCase();
-    if (!q) return catalog.agents;
-    return catalog.agents.filter((a) => a.toLowerCase().includes(q));
-  }, [agentQuery, catalog.agents]);
+    const list = catalog.agents.filter((a) => {
+      if (agentRoleFilter !== 'all' && !AGENT_ROLES[agentRoleFilter].includes(a)) return false;
+      if (q && !a.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    // Sort proficient agents to the very top for instant 1-tap selection
+    return [...list].sort((a, b) => Number(drawerPool.has(b)) - Number(drawerPool.has(a)));
+  }, [agentQuery, agentRoleFilter, catalog.agents, drawerPool]);
 
   const handleSelectAgent = async (agentName: string) => {
     if (agentDrawerPlayerIdx === null || !currentPrep) return;
     const next = [...currentPrep.homeAgents] as [string, string, string, string, string];
     const existingIdx = next.indexOf(agentName);
     if (existingIdx >= 0 && existingIdx !== agentDrawerPlayerIdx) {
-      // Swap cleanly if another teammate holds that agent
       next[existingIdx] = next[agentDrawerPlayerIdx]!;
     }
     next[agentDrawerPlayerIdx] = agentName;
     setAgentDrawerPlayerIdx(null);
     setAgentQuery('');
+    setAgentRoleFilter('all');
+    sfx.playUiTap();
     await onUpdatePrep({ mapIndex: activeMapIdx, agents: next });
   };
 
@@ -76,23 +95,24 @@ export function PrepRoom({
       defense: tacticSide === 'defense' ? nextOrder : currentPrep.homePriorities.defense,
     };
     setEditedSides((prev) => ({ ...prev, [tacticSide]: true }));
+    sfx.playUiTap();
     await onUpdatePrep({ mapIndex: activeMapIdx, priorities: nextPriorities });
   };
 
   return (
     <div className="stack">
-      {/* Compact Header & 3-Step Capsule Switcher */}
-      <div className="row-between">
-        <div className="row">
-          <button type="button" className="btn btn-sm" onClick={onBackHub}>
-            返回指挥台
+      {/* Compact Header */}
+      <div className="row-between" style={{ gap: 6, flexWrap: 'nowrap' }}>
+        <div className="row" style={{ gap: 6, flexWrap: 'nowrap', minWidth: 0 }}>
+          <button type="button" className="btn btn-sm" style={{ minHeight: 32, padding: '0 8px' }} onClick={onBackHub}>
+            <IconBack size={15} />
           </button>
-          <div className="row" style={{ gap: 6 }}>
-            <img src={clubLogoUrl(season.clubId)} alt={season.clubId} style={{ width: 26, height: 26 }} />
-            <strong>{season.clubId}</strong>
-            <span style={{ color: 'var(--ink-muted)', fontWeight: 800 }}>vs</span>
-            <img src={clubLogoUrl(match.awayRoster.id)} alt={match.awayRoster.name} style={{ width: 26, height: 26 }} />
-            <strong>{match.awayRoster.name}</strong>
+          <div className="row" style={{ gap: 5, flexWrap: 'nowrap' }}>
+            <img src={clubLogoUrl(season.clubId)} alt={season.clubId} style={{ width: 22, height: 22 }} />
+            <strong style={{ fontSize: 14 }}>{season.clubId}</strong>
+            <span style={{ color: 'var(--ink-muted)', fontWeight: 800, fontSize: 12 }}>vs</span>
+            <img src={clubLogoUrl(match.awayRoster.id)} alt={match.awayRoster.name} style={{ width: 22, height: 22 }} />
+            <strong style={{ fontSize: 14 }}>{match.awayRoster.name}</strong>
             <span className="badge badge-blue">BO{match.bestOf}</span>
           </div>
         </div>
@@ -100,21 +120,23 @@ export function PrepRoom({
           <button
             type="button"
             className="btn btn-primary btn-sm"
+            style={{ flexShrink: 0 }}
             disabled={busy}
             onClick={() => onUpdatePrep({ startLive: true })}
           >
-            确认备战 · 进入直播间
+            直接开赛
           </button>
         )}
       </div>
 
+      {/* 3-Step Capsule Switcher */}
       <div className="prep-stepper">
         <button
           type="button"
           className={`prep-step-btn ${effectiveTab === 'bp' ? 'active' : ''}`}
           onClick={() => setStepTab('bp')}
         >
-          1. 地图禁选 {isVetoDone ? '✓' : ''}
+          1 禁选 {isVetoDone ? '✓' : ''}
         </button>
         <button
           type="button"
@@ -122,7 +144,7 @@ export function PrepRoom({
           disabled={!isVetoDone}
           onClick={() => setStepTab('agents')}
         >
-          2. 整场特工
+          2 特工
         </button>
         <button
           type="button"
@@ -130,44 +152,42 @@ export function PrepRoom({
           disabled={!isVetoDone}
           onClick={() => setStepTab('tactics')}
         >
-          3. 攻防战术
+          3 战术
         </button>
       </div>
 
-      {/* BP Attribution Highlights (e.g. opponent respect-banned our signature map!) */}
+      {/* BP Attribution Banner */}
       {veto.attributions.length > 0 && (
-        <div className="stack" style={{ gap: 6 }}>
-          {veto.attributions.map((a) => (
-            <div key={a.id} className="attribution-banner">
-              <strong>{a.title}</strong>
-              <span>{a.detail}</span>
-            </div>
-          ))}
+        <div className="attribution-banner" style={{ padding: '6px 10px' }}>
+          <strong>{veto.attributions[veto.attributions.length - 1]!.title}</strong>
+          <span>{veto.attributions[veto.attributions.length - 1]!.detail}</span>
         </div>
       )}
 
-      {/* ==================== STEP 1: MAP VETO (Above-the-Fold Grid!) ==================== */}
+      {/* ==================== STEP 1: COMPACT MAP VETO ==================== */}
       {effectiveTab === 'bp' && (
         <div className="stack">
           {!veto.done && currentStep && (
-            <div className="card-subtle row-between" style={{ borderColor: 'var(--blue-border)', background: 'var(--blue-soft)' }}>
-              <strong style={{ fontSize: 14 }}>
-                当前轮次：
+            <div
+              className="card-subtle row-between"
+              style={{ borderColor: 'var(--blue-border)', background: 'var(--blue-soft)', padding: '8px 10px' }}
+            >
+              <strong style={{ fontSize: 13 }}>
                 {currentStep.action === 'ban'
-                  ? '请你禁用 1 张地图'
+                  ? '请禁用 1 张图'
                   : currentStep.action === 'pick'
-                    ? '请你选择 1 张地图'
-                    : '请你为该图选择初始攻防阵营'}
+                    ? '请选择 1 张图'
+                    : '选初始攻防'}
               </strong>
               {(currentStep.action === 'side' || currentStep.action === 'decider') && (
-                <div className="row">
+                <div className="row" style={{ gap: 6 }}>
                   <button
                     type="button"
                     className="btn btn-primary btn-sm"
                     disabled={busy}
                     onClick={() => onSubmitVeto({ side: 'attack' })}
                   >
-                    先打进攻方
+                    先攻
                   </button>
                   <button
                     type="button"
@@ -175,7 +195,7 @@ export function PrepRoom({
                     disabled={busy}
                     onClick={() => onSubmitVeto({ side: 'defense' })}
                   >
-                    先打防守方
+                    先防
                   </button>
                 </div>
               )}
@@ -190,7 +210,8 @@ export function PrepRoom({
               const pickInfo = pickIdx >= 0 ? veto.picked[pickIdx] : null;
               const ownScore = Math.round(season.mapKnowledge[mapId] ?? 50);
               const isSig = ownScore >= 75;
-              const clickable = !veto.done && !banInfo && !pickInfo && (currentStep?.action === 'ban' || currentStep?.action === 'pick');
+              const clickable =
+                !veto.done && !banInfo && !pickInfo && (currentStep?.action === 'ban' || currentStep?.action === 'pick');
 
               return (
                 <button
@@ -200,32 +221,29 @@ export function PrepRoom({
                   disabled={busy || !clickable}
                   onClick={() => onSubmitVeto({ mapId })}
                 >
-                  <div className="map-bp-art">
+                  <div className="map-bp-art" style={{ height: 68 }}>
                     <img src={mapPosterUrl(mapId)} alt={meta.name} loading="lazy" />
                     {banInfo && (
-                      <span className="badge badge-red" style={{ position: 'absolute', top: 6, right: 6 }}>
-                        {banInfo.by === 'home' ? '我方禁' : '对手禁'}
+                      <span className="badge badge-red" style={{ position: 'absolute', top: 4, right: 4, fontSize: 11 }}>
+                        {banInfo.by === 'home' ? '我禁' : '敌禁'}
                       </span>
                     )}
                     {pickInfo && (
-                      <span className="badge badge-blue" style={{ position: 'absolute', top: 6, right: 6 }}>
-                        图{pickIdx + 1} · {pickInfo.by === 'decider' ? '决胜图' : pickInfo.by === 'home' ? '我方选' : '对手选'}
+                      <span className="badge badge-blue" style={{ position: 'absolute', top: 4, right: 4, fontSize: 11 }}>
+                        图{pickIdx + 1}·{pickInfo.homeInitialSide === 'attack' ? '攻' : pickInfo.homeInitialSide === 'defense' ? '防' : '选'}
                       </span>
                     )}
                     {isSig && !banInfo && (
-                      <span className="badge badge-green" style={{ position: 'absolute', top: 6, left: 6 }}>
-                        绝活 {ownScore}
+                      <span className="badge badge-green" style={{ position: 'absolute', top: 4, left: 4, fontSize: 11 }}>
+                        绝活
                       </span>
                     )}
                   </div>
-                  <div className="map-bp-meta">
-                    <div className="row-between">
-                      <strong style={{ fontSize: 14 }}>{meta.name}</strong>
-                      <span className="badge">{meta.sideBiasLabel}</span>
-                    </div>
-                    <div style={{ fontSize: 12, color: 'var(--ink-muted)', fontWeight: 700 }} className="num">
-                      我方图分 {ownScore} · {pickInfo?.homeInitialSide ? (pickInfo.homeInitialSide === 'attack' ? '先攻' : '先防') : '待定'}
-                    </div>
+                  <div className="row-between" style={{ padding: '6px 8px', gap: 4 }}>
+                    <strong style={{ fontSize: 13 }}>{meta.name}</strong>
+                    <span className="num" style={{ fontSize: 11, fontWeight: 800, color: 'var(--ink-muted)' }}>
+                      {ownScore}分·{meta.sideBiasLabel}
+                    </span>
                   </div>
                 </button>
               );
@@ -234,15 +252,16 @@ export function PrepRoom({
         </div>
       )}
 
-      {/* ==================== STEP 2: SERIES AGENTS (Bottom Sheet Search — IME Safe!) ==================== */}
+      {/* ==================== STEP 2: COMPACT AGENT ROSTER (Single-Screen!) ==================== */}
       {effectiveTab === 'agents' && currentPrep && (
         <div className="stack">
-          <div className="row-between">
-            <div className="segmented">
+          <div className="row-between" style={{ gap: 6 }}>
+            <div className="segmented" style={{ padding: 2 }}>
               {match.mapPreps.map((mp, idx) => (
                 <button
                   key={mp.mapId}
                   type="button"
+                  style={{ padding: '4px 8px', fontSize: 12 }}
                   aria-pressed={activeMapIdx === idx}
                   onClick={() => setActiveMapIdx(idx)}
                 >
@@ -251,94 +270,141 @@ export function PrepRoom({
               ))}
             </div>
             <span className="badge badge-blue num">
-              阵容适配 {currentPrep.homeAgentFitDelta >= 0 ? `+${currentPrep.homeAgentFitDelta}` : currentPrep.homeAgentFitDelta}
+              适配 {currentPrep.homeAgentFitDelta >= 0 ? `+${currentPrep.homeAgentFitDelta}` : currentPrep.homeAgentFitDelta}
             </span>
           </div>
 
-          <section className="card stack">
-            <div className="section-title" style={{ marginBottom: 0 }}>
-              <span>{catalog.maps[currentPrep.mapId].name} · 点击选手更换特工</span>
-              <span style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
-                {currentPrep.homeInitialSide === 'attack' ? '初始进攻方' : '初始防守方'}
-              </span>
+          <section className="card stack" style={{ gap: 6 }}>
+            <div className="row-between">
+              <strong style={{ fontSize: 13 }}>{catalog.maps[currentPrep.mapId].name} 出战特工</strong>
+              <span className="badge">{currentPrep.homeInitialSide === 'attack' ? '先打进攻' : '先打防守'}</span>
             </div>
 
-            <div className="stack" style={{ gap: 8 }}>
-              {season.roster.map((player, idx) => {
-                const chosen = currentPrep.homeAgents[idx]!;
-                const extra = season.seasonalBuffs?.[player.playerId]?.extraAgents ?? [];
-                const pool = [...player.agents, ...extra];
-                const isSig = player.tier !== '铜' && player.agents[0] === chosen;
-                const isTrained = extra.includes(chosen);
-                const inPool = pool.includes(chosen);
+            {season.roster.map((player, idx) => {
+              const chosen = currentPrep.homeAgents[idx]!;
+              const extra = season.seasonalBuffs?.[player.playerId]?.extraAgents ?? [];
+              const pool = [...player.agents, ...extra];
+              const isSig = player.tier !== '铜' && player.agents[0] === chosen;
+              const isTrained = extra.includes(chosen);
+              const inPool = pool.includes(chosen);
 
-                return (
-                  <div
-                    key={player.playerId}
-                    className="row-between card-subtle"
-                    style={{ padding: '10px 12px' }}
-                  >
-                    <div>
-                      <div className="row" style={{ gap: 6 }}>
-                        <strong>{player.name}</strong>
-                        <span className={`tier-chip tier-${player.tier}`}>{player.tier}</span>
-                        {season.iglPlayerId === player.playerId && <span className="badge badge-cyan">IGL 指挥</span>}
-                      </div>
-                      <div style={{ fontSize: 12, color: 'var(--ink-muted)', marginTop: 2 }}>
-                        擅长池：{pool.join(' / ')}
-                      </div>
+              return (
+                <button
+                  key={player.playerId}
+                  type="button"
+                  className="agent-slot-row"
+                  onClick={() => {
+                    setAgentRoleFilter('all');
+                    setAgentQuery('');
+                    setAgentDrawerPlayerIdx(idx);
+                  }}
+                >
+                  <div className="row" style={{ gap: 8, minWidth: 0, flex: 1, flexWrap: 'nowrap' }}>
+                    <div className="agent-player-thumb">
+                      <img src={cardPortraitUrl(player)} alt={player.name} />
                     </div>
-
-                    <div className="row">
-                      {isSig && <span className="badge badge-green">招牌 ×1.15</span>}
-                      {isTrained && <span className="badge badge-blue">特训解锁</span>}
-                      {!inPool && <span className="badge badge-red">池外风险</span>}
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => setAgentDrawerPlayerIdx(idx)}
-                      >
-                        {chosen} · 更换
-                      </button>
+                    <div style={{ minWidth: 0, textAlign: 'left' }}>
+                      <div className="row" style={{ gap: 4, flexWrap: 'nowrap' }}>
+                        <strong style={{ fontSize: 13, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {player.name}
+                        </strong>
+                        <span className={`tier-chip tier-${player.tier}`} style={{ fontSize: 10, padding: '1px 4px' }}>
+                          {player.tier}
+                        </span>
+                        {season.iglPlayerId === player.playerId && (
+                          <span className="badge badge-cyan" style={{ fontSize: 10, padding: '0 4px' }}>IGL</span>
+                        )}
+                      </div>
+                      <div style={{ fontSize: 11, color: 'var(--ink-muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {isSig ? '★ 招牌特工 ×1.15' : isTrained ? '特训解锁' : inPool ? '熟练池内' : '池外风险'}
+                      </div>
                     </div>
                   </div>
-                );
-              })}
-            </div>
+
+                  <div className="row" style={{ gap: 6, flexShrink: 0, flexWrap: 'nowrap' }}>
+                    <img
+                      src={agentAvatarUrl(chosen)}
+                      alt={chosen}
+                      className="agent-icon-chip"
+                    />
+                    <span
+                      className={`badge ${isSig ? 'badge-green' : !inPool ? 'badge-red' : 'badge-blue'}`}
+                      style={{ fontSize: 12, padding: '3px 8px' }}
+                    >
+                      {chosen}
+                    </span>
+                  </div>
+                </button>
+              );
+            })}
           </section>
 
-          {/* Bottom Sheet Agent Picker with Controlled Search (Zero IME Disruption!) */}
-          {agentDrawerPlayerIdx !== null && (
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" className="btn" style={{ flex: 1 }} onClick={() => setStepTab('tactics')}>
+              下一步：攻防战术
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary"
+              style={{ flex: 1 }}
+              disabled={busy}
+              onClick={() => onUpdatePrep({ startLive: true })}
+            >
+              确认开赛
+            </button>
+          </div>
+
+          {/* Upgraded Bottom Sheet Agent Picker: Role Tabs + Portraits + Proficient Pinned Top */}
+          {agentDrawerPlayerIdx !== null && drawerPlayer && (
             <div className="sheet-backdrop" onClick={() => setAgentDrawerPlayerIdx(null)}>
-              <div className="sheet-panel" onClick={(e) => e.stopPropagation()}>
-                <div className="section-title">
-                  <span>为 {season.roster[agentDrawerPlayerIdx]?.name} 选择特工</span>
+              <div className="sheet-panel stack" style={{ gap: 10 }} onClick={(e) => e.stopPropagation()}>
+                <div className="row-between" style={{ flexWrap: 'nowrap' }}>
+                  <strong style={{ fontSize: 15 }}>为 {drawerPlayer.name} 选特工</strong>
                   <button type="button" className="btn btn-sm" onClick={() => setAgentDrawerPlayerIdx(null)}>
                     关闭
                   </button>
                 </div>
+
+                <div className="segmented" style={{ width: '100%' }}>
+                  <button type="button" style={{ flex: 1, padding: '4px 4px', fontSize: 12 }} aria-pressed={agentRoleFilter === 'all'} onClick={() => setAgentRoleFilter('all')}>
+                    全部
+                  </button>
+                  {(['duelist', 'controller', 'initiator', 'sentinel'] as AgentRole[]).map((role) => (
+                    <button
+                      key={role}
+                      type="button"
+                      style={{ flex: 1, padding: '4px 4px', fontSize: 12 }}
+                      aria-pressed={agentRoleFilter === role}
+                      onClick={() => setAgentRoleFilter(role)}
+                    >
+                      {ROLE_LABELS[role]}
+                    </button>
+                  ))}
+                </div>
+
                 <input
                   className="input"
-                  placeholder="输入特工名称搜索（支持中文输入法）…"
+                  style={{ minHeight: 36, padding: '6px 10px', fontSize: 13 }}
+                  placeholder="搜索特工（绿框为擅长池）…"
                   value={agentQuery}
                   onChange={(e) => setAgentQuery(e.target.value)}
-                  style={{ marginBottom: 12 }}
-                  autoFocus
                 />
-                <div className="row" style={{ gap: 8 }}>
+
+                <div className="agent-picker-grid">
                   {filteredAgents.map((agent) => {
-                    const p = season.roster[agentDrawerPlayerIdx]!;
-                    const inPool = p.agents.includes(agent) || (season.seasonalBuffs?.[p.playerId]?.extraAgents ?? []).includes(agent);
+                    const inPool = drawerPool.has(agent);
+                    const isSig = drawerPlayer.tier !== '铜' && drawerPlayer.agents[0] === agent;
                     const isCurrent = currentPrep.homeAgents[agentDrawerPlayerIdx] === agent;
                     return (
                       <button
                         key={agent}
                         type="button"
-                        className={`btn btn-sm ${isCurrent ? 'btn-primary' : inPool ? 'btn-success' : ''}`}
+                        className={`agent-pick-tile ${isCurrent ? 'current' : inPool ? 'proficient' : ''}`}
                         onClick={() => handleSelectAgent(agent)}
                       >
-                        {agent}
-                        {inPool ? ' ★' : ''}
+                        <img src={agentAvatarUrl(agent)} alt={agent} loading="lazy" />
+                        <span>{agent}</span>
+                        {isSig && <em className="agent-sig-star">★</em>}
                       </button>
                     );
                   })}
@@ -349,15 +415,16 @@ export function PrepRoom({
         </div>
       )}
 
-      {/* ==================== STEP 3: TACTICS PRIORITY (Drag + Pin-to-Top) ==================== */}
+      {/* ==================== STEP 3: COMPACT TACTICS PRIORITY ==================== */}
       {effectiveTab === 'tactics' && currentPrep && (
         <div className="stack">
-          <div className="row-between">
-            <div className="segmented">
+          <div className="row-between" style={{ gap: 6 }}>
+            <div className="segmented" style={{ padding: 2 }}>
               {match.mapPreps.map((mp, idx) => (
                 <button
                   key={mp.mapId}
                   type="button"
+                  style={{ padding: '4px 8px', fontSize: 12 }}
                   aria-pressed={activeMapIdx === idx}
                   onClick={() => setActiveMapIdx(idx)}
                 >
@@ -366,20 +433,30 @@ export function PrepRoom({
               ))}
             </div>
 
-            <div className="segmented">
-              <button type="button" aria-pressed={tacticSide === 'attack'} onClick={() => setTacticSide('attack')}>
-                进攻排序 {editedSides.attack ? '✓' : ''}
+            <div className="segmented" style={{ padding: 2 }}>
+              <button
+                type="button"
+                style={{ padding: '4px 8px', fontSize: 12 }}
+                aria-pressed={tacticSide === 'attack'}
+                onClick={() => setTacticSide('attack')}
+              >
+                攻{editedSides.attack ? '✓' : ''}
               </button>
-              <button type="button" aria-pressed={tacticSide === 'defense'} onClick={() => setTacticSide('defense')}>
-                防守排序 {editedSides.defense ? '✓' : ''}
+              <button
+                type="button"
+                style={{ padding: '4px 8px', fontSize: 12 }}
+                aria-pressed={tacticSide === 'defense'}
+                onClick={() => setTacticSide('defense')}
+              >
+                防{editedSides.defense ? '✓' : ''}
               </button>
             </div>
           </div>
 
-          <section className="card stack">
-            <div className="section-title" style={{ marginBottom: 0 }}>
-              <span>{tacticSide === 'attack' ? '进攻五类战术优先级' : '防守五类战术优先级'}（支持拖拽或一键置顶）</span>
-              <span className="badge badge-blue">前二顺位占 76%</span>
+          <section className="card stack" style={{ gap: 8 }}>
+            <div className="row-between">
+              <strong style={{ fontSize: 13 }}>{tacticSide === 'attack' ? '进攻顺位' : '防守顺位'}（点条目看克制）</strong>
+              <span className="badge badge-blue">前二占 76%</span>
             </div>
             <TacticalPriorityList
               side={tacticSide}
@@ -388,6 +465,15 @@ export function PrepRoom({
               onChange={handleTacticOrderChange}
             />
           </section>
+
+          <button
+            type="button"
+            className="btn btn-primary btn-full"
+            disabled={busy}
+            onClick={() => onUpdatePrep({ startLive: true })}
+          >
+            确认全部备战 · 进入直播间
+          </button>
         </div>
       )}
     </div>

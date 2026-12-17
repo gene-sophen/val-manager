@@ -43,11 +43,12 @@ import {
   finalizeVetoMaps,
   generateGlobalMixPack,
   generateStarterThreePacks,
+  getClubDefaultPriorities,
+  getClubStartingProfile,
   getCurrentActorTeam,
   getPrestigeScoutingPerks,
   getStagePrepBudget,
   importLegacyV026Backup,
-  quickSimulateSeries,
   recommendAgents,
   rotateMapPool,
   SEASON_2027_STAGES,
@@ -96,16 +97,6 @@ const DEFAULT_PRIORITIES: TacticalPriorities = {
   defense: [1, 0, 2, 3, 4],
 };
 
-function defaultTacticalProfile(): TacticalProfile {
-  return {
-    version: 'team-style-2',
-    origin: 'fresh-roster',
-    attack: [50, 50, 50, 50, 50],
-    defense: [50, 50, 50, 50, 50],
-    settled: [],
-  };
-}
-
 function defaultMapScores(val = 50): Record<MapId, number> {
   return Object.fromEntries(MAP_IDS.map((m) => [m, val])) as Record<MapId, number>;
 }
@@ -123,7 +114,16 @@ export class CampaignService {
     const catalog = loadGlobalCatalog();
     return {
       rulesVersion: RULES_VERSION,
-      clubs: CN_CLUBS,
+      clubs: CN_CLUBS.map((c) => {
+        const prof = getClubStartingProfile(c.id);
+        return {
+          ...c,
+          styleTag: prof.styleTag,
+          initialTeam: prof.team,
+          initialCoach: prof.coach,
+          strongMaps: prof.strongMaps,
+        };
+      }),
       maps: MAPS_META,
       agents: ALL_AGENTS,
       stages: SEASON_2027_STAGES,
@@ -294,16 +294,50 @@ export class CampaignService {
       for (const c of p.cards) career.unlockedCardIds.push(c.cardId);
     }
 
+    const clubProfile = getClubStartingProfile(club.id);
+    const isFreshCareer =
+      career.seasonHistory.length === 0 &&
+      career.ledger.length === 0 &&
+      career.coach.战术 === 50 &&
+      career.coach.临场 === 50 &&
+      career.coach.声望 === 50 &&
+      MAP_IDS.every((m) => Math.round(career.mapCoach[m] ?? 50) === 50);
+
+    const initialMapLineup = {} as Record<MapId, number>;
+    if (isFreshCareer) {
+      career.coach = { ...clubProfile.coach };
+      for (const m of MAP_IDS) {
+        const target = clubProfile.mapKnowledge[m];
+        const coachSeed = clamp(Math.round(50 + 0.5 * (target - 50)), 25, 85);
+        career.mapCoach[m] = coachSeed;
+        initialMapLineup[m] = clamp(Math.round((target - 0.6 * coachSeed) / 0.4), 20, 95);
+      }
+    } else {
+      for (const m of MAP_IDS) {
+        initialMapLineup[m] = clubProfile.mapKnowledge[m];
+      }
+    }
+
     const initialTeamStats: TeamStats = {
-      羁绊: 30,
-      状态: 50,
-      熟练: clamp(40 + 0.2 * career.coach.战术),
+      羁绊: clubProfile.team.羁绊,
+      状态: clubProfile.team.状态,
+      熟练: clamp(Math.round(clubProfile.team.熟练 + Math.max(0, (career.coach.战术 - clubProfile.coach.战术) * 0.2)), 25, 92),
     };
 
+    const initialTacticalProfile: TacticalProfile = {
+      version: 'team-style-2',
+      origin: 'club-seeded',
+      attack: [...clubProfile.attackProfile] as [number, number, number, number, number],
+      defense: [...clubProfile.defenseProfile] as [number, number, number, number, number],
+      settled: [],
+    };
+    const initialPriorities = getClubDefaultPriorities(clubProfile);
+
+    // Keep starter draft slots empty until the player actually opens a pack and picks (zero spoilers!)
     const draftByPack: Record<number, string[]> = {
-      0: starterPacks[0].recommendedLineupIds,
-      1: starterPacks[1].recommendedLineupIds,
-      2: starterPacks[2].recommendedLineupIds,
+      0: [],
+      1: [],
+      2: [],
     };
 
     this.db.transaction(() => {
@@ -328,9 +362,9 @@ export class CampaignService {
           RULES_VERSION,
           JSON.stringify(activeMaps),
           JSON.stringify(initialTeamStats),
-          JSON.stringify(defaultMapScores(50)),
-          JSON.stringify(defaultTacticalProfile()),
-          JSON.stringify(DEFAULT_PRIORITIES),
+          JSON.stringify(initialMapLineup),
+          JSON.stringify(initialTacticalProfile),
+          JSON.stringify(initialPriorities),
           JSON.stringify(starterPacks),
           JSON.stringify(draftByPack),
           now,
@@ -784,7 +818,7 @@ export class CampaignService {
     matchId: string,
     input: { priorities?: TacticalPriorities; economyDirective?: EconomyDirective; iglPlayerId?: string }
   ) {
-    const { match, season } = this.getOwnedMatch(userId, matchId);
+    const { match } = this.getOwnedMatch(userId, matchId);
     if (match.status !== 'live') throw new HttpError(409, 'NOT_LIVE', '当前比赛未在进行中');
 
     const live = JSON.parse(match.live_map_state_json) as LiveMapState;
@@ -1253,7 +1287,9 @@ export class CampaignService {
       rosterValidation: roster.length ? validateRoster(roster) : null,
       team: JSON.parse(season.team_stats_json),
       coach: career.coach,
-      mapKnowledge: homeInput?.mapKnowledge ?? defaultMapScores(50),
+      mapKnowledge:
+        homeInput?.mapKnowledge ??
+        computeEffectiveMapKnowledge(career.mapCoach, JSON.parse(season.map_lineup_json) as Record<MapId, number>),
       tacticalProfile: JSON.parse(season.tactical_profile_json),
       tacticPriorities: JSON.parse(season.tactic_priorities_json),
       seasonalBuffs: JSON.parse(season.seasonal_buffs_json),

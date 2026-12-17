@@ -349,7 +349,7 @@ export function createAppServer(options: AppServerOptions = {}) {
       const body = await readJsonBody(req);
       respond(201, service.createStageMatch(userId, m[1]!, {
         isGrandFinal: Boolean(body.isGrandFinal),
-        customAwayRef: body.customAwayRef as Parameters<CampaignService['createStageMatch']>[2]['customAwayRef'],
+        customAwayRef: body.customAwayRef as NonNullable<Parameters<CampaignService['createStageMatch']>[2]>['customAwayRef'],
       }));
       return;
     }
@@ -435,7 +435,7 @@ export function createAppServer(options: AppServerOptions = {}) {
     reqStream.headers = normalizedHeaders;
     (reqStream as any).socket = { remoteAddress: '127.0.0.1' };
 
-    return new Promise((resolve, reject) => {
+    return new Promise((resolve) => {
       let status = 200;
       const outHeaders: Record<string, string> = {};
       const chunks: Buffer[] = [];

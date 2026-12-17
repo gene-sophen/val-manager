@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { PlayerCardView } from '../components/PlayerCard';
-import type { CardTier, CareerProfile, CatalogResponse, Region } from '../types';
+import { PlayerDetailSheet } from '../components/PlayerDetailSheet';
+import type { CardTier, CareerProfile, CatalogResponse, PlayerCard, Region } from '../types';
 
 interface AlbumViewProps {
   catalog: CatalogResponse;
@@ -12,6 +13,7 @@ export function AlbumView({ catalog, career }: AlbumViewProps) {
   const [tierFilter, setTierFilter] = useState<'ALL' | CardTier>('ALL');
   const [onlyUnlocked, setOnlyUnlocked] = useState(false);
   const [query, setQuery] = useState('');
+  const [detailCard, setDetailCard] = useState<PlayerCard | null>(null);
 
   const unlockedSet = useMemo(() => new Set(career.unlockedCardIds), [career.unlockedCardIds]);
 
@@ -22,78 +24,96 @@ export function AlbumView({ catalog, career }: AlbumViewProps) {
       .filter((c) => (tierFilter === 'ALL' ? true : c.tier === tierFilter))
       .filter((c) => (onlyUnlocked ? unlockedSet.has(c.cardId) : true))
       .filter((c) => (!q ? true : c.name.toLowerCase().includes(q) || c.team.toLowerCase().includes(q)))
-      .slice(0, 60);
+      .slice(0, 75);
   }, [catalog.cards, regionFilter, tierFilter, onlyUnlocked, query, unlockedSet]);
 
   return (
     <div className="stack">
-      <section className="card stack">
-        <div className="row-between">
+      <section className="card stack" style={{ gap: 10 }}>
+        <div className="row-between" style={{ gap: 6 }}>
           <div>
-            <h2 style={{ margin: 0, fontSize: 18, fontWeight: 900 }}>全球选手图鉴与教练荣誉室</h2>
-            <div style={{ fontSize: 13, color: 'var(--ink-muted)' }} className="num">
-              已收集 {unlockedSet.size} / {catalog.cards.length} 张 · 历史赛年 {career.seasonHistory.length} 年 · 荣誉奖杯 {career.honorRecords.length} 座
+            <strong style={{ fontSize: 16 }}>图鉴与荣誉</strong>
+            <div style={{ fontSize: 12, color: 'var(--ink-muted)' }} className="num">
+              收集 {unlockedSet.size}/{catalog.cards.length} · {career.seasonHistory.length} 赛年 · {career.honorRecords.length} 荣誉
             </div>
           </div>
-          <div className="row num">
-            <span className="badge badge-blue">教练战术 {Math.round(career.coach.战术)}</span>
-            <span className="badge badge-blue">教练临场 {Math.round(career.coach.临场)}</span>
-            <span className="badge badge-amber">声望 {Math.round(career.coach.声望)}</span>
+          <div className="row num" style={{ gap: 4 }}>
+            <span className="badge badge-blue">战 {Math.round(career.coach.战术)}</span>
+            <span className="badge badge-blue">临 {Math.round(career.coach.临场)}</span>
+            <span className="badge badge-amber">望 {Math.round(career.coach.声望)}</span>
           </div>
         </div>
 
         {career.honorRecords.length > 0 && (
-          <div className="row">
-            {career.honorRecords.slice(0, 8).map((h, i) => (
+          <div className="row" style={{ gap: 5 }}>
+            {career.honorRecords.slice(0, 6).map((h, i) => (
               <span key={i} className="badge badge-amber">
-                🏆 {h.year} {h.stageName} 第 {h.rank} 名
+                {h.year} {h.stageName} #{h.rank}
               </span>
             ))}
           </div>
         )}
 
-        <div className="row">
+        <div className="row" style={{ gap: 6 }}>
           <input
             className="input"
-            style={{ flex: 1, minWidth: 160 }}
-            placeholder="搜索选手名或战队…"
+            style={{ flex: 1, minWidth: 110, minHeight: 34, padding: '4px 10px', fontSize: 13 }}
+            placeholder="搜选手 / 战队…"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
-          <select className="input" style={{ width: 'auto', minWidth: 118 }} value={regionFilter} onChange={(e) => setRegionFilter(e.target.value as 'ALL' | Region)}>
-            <option value="ALL">全部赛区</option>
+          <select
+            className="input"
+            style={{ width: 'auto', minHeight: 34, padding: '4px 8px', fontSize: 12 }}
+            value={regionFilter}
+            onChange={(e) => setRegionFilter(e.target.value as 'ALL' | Region)}
+          >
+            <option value="ALL">全赛区</option>
             <option value="CN">CN</option>
             <option value="AMER">AMER</option>
             <option value="EMEA">EMEA</option>
             <option value="PAC">PAC</option>
           </select>
-          <select className="input" style={{ width: 'auto', minWidth: 118 }} value={tierFilter} onChange={(e) => setTierFilter(e.target.value as 'ALL' | CardTier)}>
-            <option value="ALL">全部品质</option>
-            <option value="钻">钻卡</option>
-            <option value="金">金卡</option>
-            <option value="银">银卡</option>
-            <option value="铜">铜卡</option>
+          <select
+            className="input"
+            style={{ width: 'auto', minHeight: 34, padding: '4px 8px', fontSize: 12 }}
+            value={tierFilter}
+            onChange={(e) => setTierFilter(e.target.value as 'ALL' | CardTier)}
+          >
+            <option value="ALL">全品质</option>
+            <option value="钻">钻</option>
+            <option value="金">金</option>
+            <option value="银">银</option>
+            <option value="铜">铜</option>
           </select>
           <button
             type="button"
             className={`btn btn-sm ${onlyUnlocked ? 'btn-primary' : ''}`}
             onClick={() => setOnlyUnlocked((v) => !v)}
           >
-            {onlyUnlocked ? '仅看已解锁' : '显示全部'}
+            {onlyUnlocked ? '已收' : '全部'}
           </button>
         </div>
 
-        <div className="card-grid-5">
+        <div className="card-grid-compact-5">
           {filtered.map((card) => (
             <PlayerCardView
               key={card.cardId}
               card={card}
               dimmed={!unlockedSet.has(card.cardId)}
-              badgeText={unlockedSet.has(card.cardId) ? '已收集' : '未解锁'}
+              onClick={() => setDetailCard(card)}
             />
           ))}
         </div>
       </section>
+
+      {detailCard && (
+        <PlayerDetailSheet
+          card={detailCard}
+          selected={unlockedSet.has(detailCard.cardId)}
+          onClose={() => setDetailCard(null)}
+        />
+      )}
     </div>
   );
 }
