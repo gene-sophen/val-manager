@@ -47,32 +47,54 @@ export function importLegacyV026Backup(rawInput: string | Record<string, unknown
     }
   }
 
-  // 3. Player Familiarity
+  // 3. Player Familiarity (guarded against prototype pollution keys and clamped cleanly)
+  const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
   const oldFam = src.familiarity as Record<string, unknown> | undefined;
   let importedFamiliarityCount = 0;
   if (oldFam && typeof oldFam === 'object') {
     for (const [key, val] of Object.entries(oldFam)) {
+      const cleanKey = key.normalize('NFKC').trim().toLowerCase();
+      if (!cleanKey || FORBIDDEN_KEYS.has(cleanKey)) continue;
       const n = Number(val);
       if (Number.isFinite(n) && n > 0) {
-        career.familiarity[key.normalize('NFKC').trim().toLowerCase()] = n;
+        career.familiarity[cleanKey] = Math.round(clamp(n, 0, 100) * 100) / 100;
         importedFamiliarityCount++;
       }
     }
   }
 
-  // 4. Unlocked Album Cards (match legacy card keys to canonical cardIds where possible)
+  // 4. Unlocked Album Cards (match Diamond cards by playerId + cut BEFORE normal card prefix fallback)
   const oldUnlocked = Array.isArray(src.unlocked) ? src.unlocked : [];
   const unlockedSet = new Set<string>();
   for (const item of oldUnlocked) {
     const text = String(item).normalize('NFKC').trim().toLowerCase();
-    const direct = catalog.allCards.find(
-      (c) =>
-        c.cardId === text ||
-        c.playerId === text ||
-        text.startsWith(`${c.playerId}-`) ||
-        text.startsWith(`${c.playerId}:`)
-    );
-    if (direct) unlockedSet.add(direct.cardId);
+    if (!text || FORBIDDEN_KEYS.has(text)) continue;
+
+    // 4a. Exact cardId match first
+    let matched = catalog.allCards.find((c) => c.cardId.toLowerCase() === text);
+    // 4b. Diamond card match (playerId + cut, or explicit diamond/钻 tag)
+    if (!matched) {
+      matched = catalog.diamondCards.find((c) => {
+        const cutLower = (c.cut ?? '').normalize('NFKC').trim().toLowerCase();
+        const hasPlayer = text === c.playerId || text.startsWith(`${c.playerId}-`) || text.startsWith(`${c.playerId}:`) || text.includes(c.playerId);
+        return hasPlayer && Boolean(cutLower) && text.includes(cutLower);
+      });
+    }
+    if (!matched && (text.includes('diamond') || text.includes('钻'))) {
+      matched = catalog.diamondCards.find(
+        (c) => text.startsWith(`${c.playerId}-`) || text.startsWith(`${c.playerId}:`)
+      );
+    }
+    // 4c. Normal card match
+    if (!matched) {
+      matched = catalog.normalCards.find(
+        (c) =>
+          c.playerId === text ||
+          text.startsWith(`${c.playerId}-`) ||
+          text.startsWith(`${c.playerId}:`)
+      );
+    }
+    if (matched) unlockedSet.add(matched.cardId);
     else unlockedSet.add(text);
   }
   career.unlockedCardIds = [...unlockedSet];

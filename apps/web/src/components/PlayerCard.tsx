@@ -1,4 +1,4 @@
-import { cardPortraitUrl } from '../api';
+import { applyImageFallback, cardPortraitUrl, PORTRAIT_FALLBACK_DATA_URI } from '../api';
 import type { PlayerCard } from '../types';
 import { IconCheck } from './Icons';
 
@@ -57,9 +57,7 @@ export function PlayerCardView({
           src={cardPortraitUrl(card)}
           alt={card.name}
           loading="lazy"
-          onError={(e) => {
-            (e.currentTarget as HTMLImageElement).style.visibility = 'hidden';
-          }}
+          onError={applyImageFallback(PORTRAIT_FALLBACK_DATA_URI)}
         />
         <span className={`mini-tier-dot tier-${card.tier}`}>{card.tier}</span>
         <span className="mini-rating-tag num">{card.rating}</span>
@@ -70,13 +68,14 @@ export function PlayerCardView({
           </span>
         )}
         {!selected && badgeText && (
-          <span className="mini-import-pip" style={{ left: 'auto', right: 3, background: 'var(--blue)' }}>
+          <span className="mini-import-pip" style={{ left: 'auto', right: 3, background: 'var(--blue)', color: '#ffffff' }}>
             {badgeText}
           </span>
         )}
       </div>
       <div className="mini-card-footer">
         <span className="mini-card-name">{card.name}</span>
+        <span className="mini-card-club-sub">{card.team}</span>
       </div>
     </button>
   );

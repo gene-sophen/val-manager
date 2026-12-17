@@ -118,20 +118,47 @@ export function settleMapProgression(
     familiarityGains[p.playerId] = gain;
   }
 
-  // Coach Tactics & Clutch evaluation (meaningful growth slope: up to ±2.5 per map instead of ±1/series!)
+  // Coach Tactics & Clutch evaluation:
+  // Separates win-floor & outperformance bonus from naive mean-reversion toward 50
+  // so high-rated (70+) coaches winning expected maps earn steady growth instead of regressing!
   const observedRate = input.rounds.filter((r) => r.homeWon).length / n;
   const probs = input.rounds.map((r) => r.expectedWinProb).filter(Number.isFinite);
   const expectedRate = probs.length === n ? probs.reduce((a, b) => a + b, 0) / n : null;
 
-  const tacticalScore = clamp(50 + 110 * (input.plannedExpected - input.standardExpected));
-  const clinicalScore =
-    expectedRate !== null ? clamp(50 + 130 * (observedRate - expectedRate) * (n / (n + 10))) : null;
+  const tacticalEdge = input.plannedExpected - input.standardExpected;
+  const tacticalScore = clamp(50 + 110 * tacticalEdge);
+  const clinicalEdge = expectedRate !== null ? (observedRate - expectedRate) * (n / (n + 10)) : null;
+  const clinicalScore = clinicalEdge !== null ? clamp(50 + 130 * clinicalEdge) : null;
 
   const beforeTactics = career.coach.战术;
   const beforeClutch = career.coach.临场;
-  career.coach.战术 = clamp(beforeTactics + clamp(0.08 * (tacticalScore - beforeTactics), -2.0, 2.5));
-  if (clinicalScore !== null) {
-    career.coach.临场 = clamp(beforeClutch + clamp(0.10 * (clinicalScore - beforeClutch), -2.0, 2.5));
+
+  const rawTacticsDelta = 9.5 * tacticalEdge + (won ? 0.35 : -0.25);
+  let tacticsDelta = clamp(
+    rawTacticsDelta >= 0
+      ? rawTacticsDelta * (1 - beforeTactics / 125)
+      : rawTacticsDelta * (0.65 + beforeTactics / 140),
+    -1.8,
+    2.5
+  );
+  if (won && tacticalEdge >= -0.02) {
+    tacticsDelta = Math.max(0.08, tacticsDelta);
+  }
+  career.coach.战术 = clamp(beforeTactics + tacticsDelta);
+
+  if (clinicalEdge !== null && expectedRate !== null) {
+    const rawClutchDelta = 12.5 * clinicalEdge + (won ? 0.35 : -0.30);
+    let clutchDelta = clamp(
+      rawClutchDelta >= 0
+        ? rawClutchDelta * (1 - beforeClutch / 125)
+        : rawClutchDelta * (0.65 + beforeClutch / 140),
+      -1.8,
+      2.5
+    );
+    if (won && observedRate >= expectedRate - 0.03) {
+      clutchDelta = Math.max(0.08, clutchDelta);
+    }
+    career.coach.临场 = clamp(beforeClutch + clutchDelta);
   }
 
   // Team steady growth & half-decay form toward 50

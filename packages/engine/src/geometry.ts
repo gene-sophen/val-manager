@@ -131,46 +131,6 @@ export function lineIntersectsCircle(a: Point2D, b: Point2D, center: Point2D, ra
   return Math.hypot(px - center.x, py - center.y) <= radius;
 }
 
-class MinHeap {
-  private readonly items: Array<{ id: number; g: number; cost: number }> = [];
-
-  get size(): number {
-    return this.items.length;
-  }
-
-  push(item: { id: number; g: number; cost: number }): void {
-    const arr = this.items;
-    let i = arr.length;
-    arr.push(item);
-    while (i > 0) {
-      const parent = (i - 1) >> 1;
-      if (arr[parent]!.cost <= item.cost) break;
-      arr[i] = arr[parent]!;
-      i = parent;
-    }
-    arr[i] = item;
-  }
-
-  pop(): { id: number; g: number; cost: number } | undefined {
-    const arr = this.items;
-    if (!arr.length) return undefined;
-    const top = arr[0]!;
-    const last = arr.pop()!;
-    if (arr.length > 0) {
-      let i = 0;
-      while (i * 2 + 1 < arr.length) {
-        let j = i * 2 + 1;
-        if (j + 1 < arr.length && arr[j + 1]!.cost < arr[j]!.cost) j++;
-        if (arr[j]!.cost >= last.cost) break;
-        arr[i] = arr[j]!;
-        i = j;
-      }
-      arr[i] = last;
-    }
-    return top;
-  }
-}
-
 export const SPLIT_STAIRWELL_WALL = {
   id: 'b-heaven-stairwell-west',
   points: [
@@ -188,7 +148,7 @@ export const SPLIT_STAIRWELL_WALL = {
  * High-performance continuous 2.5D polygon geometry.
  * Fixes legacy hot-path bottlenecks:
  *  1) Pre-converts all level polygons + AABBs once in constructor (zero alloc in heightAt).
- *  2) Shares static floor/edge spatial hashes & base A* grid across door states.
+ *  2) Shares static floor/edge spatial hashes across door states.
  *  3) Natively embeds connected-body shoulder sampling (no Object.create monkey-patching).
  */
 export class OptimizedGeometryV2 {
@@ -204,11 +164,6 @@ export class OptimizedGeometryV2 {
   private readonly airRows: Array<Map<number, Segment[]>>;
   private readonly floorCache = new Map<string, boolean>();
   private readonly sightCache = new Map<string, boolean>();
-  private readonly routeCacheByDoorKey = new Map<string, Map<string, Point2D[]>>();
-  private readonly gridByDoorKey = new Map<string, { cols: number; rows: number; open: Uint8Array }>();
-  private baseStaticOpen: Uint8Array | null = null;
-  private gridCols = 0;
-  private gridRows = 0;
 
   constructor(data: GeometryDataV2, mapId?: string) {
     if (data.schemaVersion !== 2 || !data.floorContours?.length) {
@@ -540,184 +495,5 @@ export class OptimizedGeometryV2 {
       if (this.bodyConnected(b, sample, state) && this.canObserve(origin, sample, state)) hits++;
     }
     return hits / 3;
-  }
-
-  shootTrace(a: Point2D, b: Point2D, state?: GeometryState): { x: number; y: number; bodyOffset: number } | null {
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy) || 1;
-    const nx = (-dy / len) * 2.5;
-    const ny = (dx / len) * 2.5;
-    const az = a.z ?? this.heightAt(a);
-    const bz = b.z ?? this.heightAt(b);
-    const origin: Point2D = { x: a.x, y: a.y, z: az, eyeHeight: a.eyeHeight ?? 1.6 };
-    for (const s of [0, -1, 1]) {
-      const aim: Point2D = { x: b.x + nx * s, y: b.y + ny * s, z: bz, eyeHeight: b.eyeHeight ?? 1.6 };
-      if (this.bodyConnected(b, aim, state) && this.canObserve(origin, aim, state)) {
-        return { x: aim.x, y: aim.y, bodyOffset: s };
-      }
-    }
-    return null;
-  }
-
-  private getDoorKey(state?: GeometryState): string {
-    if (!this.data.dynamicDoors) return '';
-    const closed: string[] = [];
-    for (const o of this.obstacles) {
-      if (o.door && this.isObstacleActive(o, state)) closed.push(o.id);
-    }
-    closed.sort();
-    return closed.join('|');
-  }
-
-  private ensureGrid(state?: GeometryState): { cols: number; rows: number; open: Uint8Array } {
-    const doorKey = this.getDoorKey(state);
-    const existing = this.gridByDoorKey.get(doorKey);
-    if (existing) return existing;
-
-    if (!this.baseStaticOpen) {
-      this.gridCols = Math.ceil(this.width / this.step);
-      this.gridRows = Math.ceil(this.height / this.step);
-      this.baseStaticOpen = new Uint8Array(this.gridCols * this.gridRows);
-      const allOpenDoors: Record<string, string> = {};
-      for (const o of this.obstacles) {
-        if (o.door) allOpenDoors[o.id] = 'open';
-      }
-      const noDoorState: GeometryState = { doors: allOpenDoors };
-      for (let y = 0; y < this.gridRows; y++) {
-        for (let x = 0; x < this.gridCols; x++) {
-          this.baseStaticOpen[y * this.gridCols + x] = this.contains(
-            { x: (x + 0.5) * this.step, y: (y + 0.5) * this.step },
-            noDoorState
-          )
-            ? 1
-            : 0;
-        }
-      }
-    }
-
-    // Clone base static walkability grid and only punch out currently closed doors!
-    const open = new Uint8Array(this.baseStaticOpen);
-    for (const o of this.obstacles) {
-      if (!o.door || !this.isObstacleActive(o, state) || o.blocksMovement === false) continue;
-      const xMin = Math.max(0, Math.floor(o.bounds.left / this.step) - 1);
-      const xMax = Math.min(this.gridCols - 1, Math.ceil(o.bounds.right / this.step) + 1);
-      const yMin = Math.max(0, Math.floor(o.bounds.top / this.step) - 1);
-      const yMax = Math.min(this.gridRows - 1, Math.ceil(o.bounds.bottom / this.step) + 1);
-      for (let y = yMin; y <= yMax; y++) {
-        for (let x = xMin; x <= xMax; x++) {
-          if (pointInPolygon({ x: (x + 0.5) * this.step, y: (y + 0.5) * this.step }, o.points)) {
-            open[y * this.gridCols + x] = 0;
-          }
-        }
-      }
-    }
-
-    const grid = { cols: this.gridCols, rows: this.gridRows, open };
-    this.gridByDoorKey.set(doorKey, grid);
-    return grid;
-  }
-
-  route(start: Point2D, end: Point2D, state?: GeometryState): Point2D[] | null {
-    if (!this.contains(start, state) || !this.contains(end, state)) return null;
-    if (this.canWalk(start, end, state)) return [{ x: start.x, y: start.y }, { x: end.x, y: end.y }];
-
-    const doorKey = this.getDoorKey(state);
-    let cache = this.routeCacheByDoorKey.get(doorKey);
-    if (!cache) {
-      cache = new Map();
-      this.routeCacheByDoorKey.set(doorKey, cache);
-    }
-    const routeKey = `${start.x.toFixed(1)}:${start.y.toFixed(1)}:${end.x.toFixed(1)}:${end.y.toFixed(1)}`;
-    const cached = cache.get(routeKey);
-    if (cached) return cached.map((p) => ({ x: p.x, y: p.y }));
-
-    const { cols, rows, open } = this.ensureGrid(state);
-    const xy = (id: number): Point2D => ({
-      x: ((id % cols) + 0.5) * this.step,
-      y: (Math.floor(id / cols) + 0.5) * this.step,
-    });
-
-    const nearest = (p: Point2D): number => {
-      const cx = Math.floor(p.x / this.step);
-      const cy = Math.floor(p.y / this.step);
-      for (let r = 0; r < 5; r++) {
-        let best = -1;
-        let bestDist = Infinity;
-        for (let y = Math.max(0, cy - r); y <= Math.min(rows - 1, cy + r); y++) {
-          for (let x = Math.max(0, cx - r); x <= Math.min(cols - 1, cx + r); x++) {
-            const id = y * cols + x;
-            if (!open[id]) continue;
-            const q = xy(id);
-            const d = distance2D(p, q);
-            if (d < bestDist && this.canWalk(p, q, state)) {
-              best = id;
-              bestDist = d;
-            }
-          }
-        }
-        if (best >= 0) return best;
-      }
-      return -1;
-    };
-
-    const first = nearest(start);
-    const last = nearest(end);
-    if (first < 0 || last < 0) return null;
-
-    const bestG = new Float64Array(open.length);
-    bestG.fill(Infinity);
-    const prev = new Int32Array(open.length);
-    prev.fill(-1);
-    const heap = new MinHeap();
-    const goalPt = xy(last);
-    bestG[first] = 0;
-    heap.push({ id: first, g: 0, cost: distance2D(xy(first), goalPt) });
-
-    while (heap.size > 0) {
-      const cur = heap.pop()!;
-      if (cur.g !== bestG[cur.id]) continue;
-      if (cur.id === last) break;
-      const cx = cur.id % cols;
-      const cy = Math.floor(cur.id / cols);
-      const cp = xy(cur.id);
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          if (dx === 0 && dy === 0) continue;
-          const nx = cx + dx;
-          const ny = cy + dy;
-          if (nx < 0 || nx >= cols || ny < 0 || ny >= rows) continue;
-          const nid = ny * cols + nx;
-          if (!open[nid]) continue;
-          const np = xy(nid);
-          const ng = cur.g + distance2D(cp, np);
-          if (ng >= bestG[nid]!) continue;
-          bestG[nid] = ng;
-          prev[nid] = cur.id;
-          heap.push({ id: nid, g: ng, cost: ng + distance2D(np, goalPt) });
-        }
-      }
-    }
-
-    if (!Number.isFinite(bestG[last])) return null;
-    const raw: Point2D[] = [{ x: end.x, y: end.y }];
-    for (let id = last; id >= 0; id = prev[id]!) {
-      raw.unshift(xy(id));
-      if (id === first) break;
-    }
-    raw.unshift({ x: start.x, y: start.y });
-
-    // String-pull smoothing
-    const result: Point2D[] = [raw[0]!];
-    let i = 0;
-    while (i < raw.length - 1) {
-      let j = raw.length - 1;
-      while (j > i + 1 && !this.canWalk(raw[i]!, raw[j]!, state)) j--;
-      result.push(raw[j]!);
-      i = j;
-    }
-    if (cache.size > 2000) cache.clear();
-    cache.set(routeKey, result);
-    return result.map((p) => ({ x: p.x, y: p.y }));
   }
 }

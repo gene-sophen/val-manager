@@ -1,9 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createAppServer } from '../src/server.ts';
+import { assertValidProductionAuthSecret, hashPassword, verifyPassword } from '../src/auth.ts';
+import { RateLimiter } from '../src/rate-limit.ts';
+import { createAppServer, getClientIp } from '../src/server.ts';
+import { SpatialWorkerPool } from '../src/worker-pool.ts';
 
 type AppInstance = ReturnType<typeof createAppServer>;
 
@@ -445,5 +449,404 @@ test('security & edge cases: 401 unauthorized, 400 max-2-import rejection, halft
     assert.equal(validHalf.status, 200);
   } finally {
     await app.close();
+  }
+});
+
+test('auth hardening: production secret fail-fast, async scrypt + legacy hash compat, logout token revocation, proxy IP & RateLimiter LRU', async () => {
+  // 1. Production AUTH_SECRET fail-fast
+  assert.throws(() => assertValidProductionAuthSecret(undefined, 'production'));
+  assert.throws(() => assertValidProductionAuthSecret('short-secret', 'production'));
+  assert.throws(() => assertValidProductionAuthSecret('change-this-in-production-env', 'production'));
+  assert.throws(() => assertValidProductionAuthSecret('val-manager-dev-secret-change-me', 'production'));
+  assert.doesNotThrow(() => assertValidProductionAuthSecret('a'.repeat(32), 'production'));
+
+  // 2. Async scrypt format + legacy hash backward compatibility
+  const modernHash = await hashPassword('s3cr3t-pass');
+  assert.ok(modernHash.startsWith('scrypt$16384$8$1$'));
+  assert.equal(await verifyPassword('s3cr3t-pass', modernHash), true);
+  assert.equal(await verifyPassword('wrong-pass', modernHash), false);
+
+  const legacySalt = crypto.randomBytes(16).toString('hex');
+  const legacyDerived = crypto.scryptSync('legacy-pass', legacySalt, 64).toString('hex');
+  const legacyHash = `scrypt:${legacySalt}:${legacyDerived}`;
+  assert.equal(await verifyPassword('legacy-pass', legacyHash), true);
+  assert.equal(await verifyPassword('wrong-pass', legacyHash), false);
+
+  // 3. getClientIp proxy trust & rightmost untrusted hop
+  const untrustedReq = {
+    socket: { remoteAddress: '203.0.113.5' },
+    headers: { 'x-forwarded-for': '198.51.100.1', 'x-real-ip': '198.51.100.2' },
+  } as any;
+  assert.equal(getClientIp(untrustedReq, true), '203.0.113.5');
+
+  const trustedReq = {
+    socket: { remoteAddress: '::ffff:127.0.0.1' },
+    headers: { 'x-forwarded-for': '1.2.3.4, 198.51.100.99, 10.0.0.5' },
+  } as any;
+  assert.equal(getClientIp(trustedReq, true), '198.51.100.99');
+
+  // 4. RateLimiter bounded LRU eviction
+  const rl = new RateLimiter({ maxEntries: 3, sweepIntervalMs: 60_000 });
+  try {
+    rl.check('k1', 5, 60_000);
+    rl.check('k2', 5, 60_000);
+    rl.check('k3', 5, 60_000);
+    rl.check('k4', 5, 60_000);
+    assert.equal(rl.size(), 3);
+  } finally {
+    rl.dispose();
+  }
+
+  // 5. Logout token revocation + catalog ETag 304 + security headers + HEAD
+  const app = createAppServer({ dbPath: ':memory:', workerCount: 1 });
+  try {
+    const cat1 = await api(app, 'GET', '/api/catalog');
+    assert.equal(cat1.status, 200);
+    assert.equal(cat1.headers['x-content-type-options'], 'nosniff');
+    assert.equal(cat1.headers['x-frame-options'], 'DENY');
+    assert.equal(cat1.headers['referrer-policy'], 'strict-origin-when-cross-origin');
+    assert.equal(cat1.headers['cache-control'], 'public, max-age=300');
+    assert.ok(cat1.headers['etag']);
+
+    const cat304 = await api(app, 'GET', '/api/catalog', { headers: { 'If-None-Match': cat1.headers['etag']! } });
+    assert.equal(cat304.status, 304);
+
+    const headHealth = await api(app, 'HEAD', '/health');
+    assert.equal(headHealth.status, 200);
+    assert.equal(headHealth.rawBody.length, 0);
+
+    const reg = await api(app, 'POST', '/api/auth/register', {
+      body: { username: 'logout_coach', password: 'password123' },
+    });
+    assert.equal(reg.status, 201);
+    const oldToken: string = reg.body.token;
+
+    const meBefore = await api(app, 'GET', '/api/auth/me', { token: oldToken });
+    assert.equal(meBefore.status, 200);
+
+    const logoutRes = await api(app, 'POST', '/api/auth/logout', { token: oldToken });
+    assert.equal(logoutRes.status, 200);
+    assert.equal(logoutRes.body.ok, true);
+
+    // Revoked token must be rejected with 401
+    const meAfter = await api(app, 'GET', '/api/auth/me', { token: oldToken });
+    assert.equal(meAfter.status, 401);
+    assert.equal(meAfter.body.error.code, 'TOKEN_REVOKED');
+
+    // Fresh login succeeds with new token_version
+    const relogin = await api(app, 'POST', '/api/auth/login', {
+      body: { username: 'logout_coach', password: 'password123' },
+    });
+    assert.equal(relogin.status, 200);
+    const meRelogin = await api(app, 'GET', '/api/auth/me', { token: relogin.body.token });
+    assert.equal(meRelogin.status, 200);
+
+    // Case-insensitive duplicate username rejected with 409
+    const dupCase = await api(app, 'POST', '/api/auth/register', {
+      body: { username: 'LOGOUT_COACH', password: 'password123' },
+    });
+    assert.equal(dupCase.status, 409);
+  } finally {
+    await app.close();
+  }
+});
+
+test('input validation 400s, halftime once-per-map guard, resetRecommended prep, concurrent advanceMatch, summary_json fast path & legacy import hardening', async () => {
+  const app = createAppServer({ dbPath: ':memory:', workerCount: 2 });
+  try {
+    const guest = await api(app, 'POST', '/api/auth/guest');
+    const token: string = guest.body.token;
+
+    // Non-object JSON body rejected with 400
+    for (const rawBody of ['null', '[1,2,3]', '"hello"', '123']) {
+      const res = await api(app, 'POST', '/api/seasons', { token, body: rawBody });
+      assert.equal(res.status, 400);
+      assert.equal(res.body.error.code, 'INVALID_BODY');
+    }
+
+    // Overly long Idempotency-Key rejected with 400
+    const badIdem = await api(app, 'POST', '/api/seasons', {
+      token,
+      body: { clubId: 'EDG' },
+      headers: { 'Idempotency-Key': 'k'.repeat(129) },
+    });
+    assert.equal(badIdem.status, 400);
+
+    // Hardened legacy backup import: prototype keys stripped, familiarity clamped, repeated import doesn't duplicate or re-inflate
+    const backupPayload = JSON.stringify({
+      state: {
+        coach: { 战术: 80, 临场: 75, 声望: 70 },
+        mapCoach: { ascent: 82 },
+        familiarity: { zmjjkk: 999, __proto__: 100, constructor: 100 },
+        unlocked: ['zmjjkk-金'],
+        honorRecords: [{ year: 2026, stageIndex: 1, stageName: '启点赛', rank: 1, cards: ['zmjjkk-金'] }],
+        seasons: [{ year: 2026, clubId: 'EDG', stagesCompleted: 8, bestRank: 1, points: 20 }],
+      },
+    });
+    const imp1 = await api(app, 'POST', '/api/career/import-legacy', { token, body: backupPayload });
+    assert.equal(imp1.status, 200);
+    assert.equal(imp1.body.career.familiarity.zmjjkk, 100);
+    assert.equal(Object.prototype.hasOwnProperty.call(imp1.body.career.familiarity, 'constructor'), false);
+    assert.equal(imp1.body.career.honorRecords.length, 1);
+
+    // Second import with inflated coach stats does NOT overwrite coach or duplicate records
+    const imp2 = await api(app, 'POST', '/api/career/import-legacy', {
+      token,
+      body: {
+        state: {
+          coach: { 战术: 99, 临场: 99, 声望: 99 },
+          honorRecords: [{ year: 2026, stageIndex: 1, stageName: '启点赛', rank: 1, cards: ['zmjjkk-金'] }],
+          seasons: [{ year: 2026, clubId: 'EDG', stagesCompleted: 8, bestRank: 1, points: 20 }],
+        },
+      },
+    });
+    assert.equal(imp2.status, 200);
+    assert.equal(imp2.body.career.coach.战术, 80);
+    assert.equal(imp2.body.career.honorRecords.length, 1);
+    assert.equal(imp2.body.career.seasonHistory.length, 1);
+
+    // Start season with idempotency key, then replay with DIFFERENT body -> 409 conflict
+    const ssn = await api(app, 'POST', '/api/seasons', {
+      token,
+      body: { clubId: 'EDG', seed: 'hardening-seed' },
+      headers: { 'Idempotency-Key': 'start-hardening' },
+    });
+    assert.equal(ssn.status, 201);
+    const seasonId: string = ssn.body.id;
+
+    const idemMismatch = await api(app, 'POST', '/api/seasons', {
+      token,
+      body: { clubId: 'BLG', seed: 'other-seed' },
+      headers: { 'Idempotency-Key': 'start-hardening' },
+    });
+    assert.equal(idemMismatch.status, 409);
+    assert.equal(idemMismatch.body.error.code, 'IDEMPOTENCY_CONFLICT');
+
+    await api(app, 'POST', `/api/seasons/${seasonId}/roster/confirm`, {
+      token,
+      body: { packIndex: 0, cardIds: ssn.body.starterPacks[0].recommendedLineupIds },
+    });
+
+    // Invalid prep action inputs -> 400
+    assert.equal(
+      (await api(app, 'POST', `/api/seasons/${seasonId}/prep/action`, { token, body: { actionId: 'not_real' } })).status,
+      400
+    );
+    assert.equal(
+      (
+        await api(app, 'POST', `/api/seasons/${seasonId}/prep/action`, {
+          token,
+          body: { actionId: 'tactic_signature_drill', targetSide: 'invalid_side' },
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await api(app, 'POST', `/api/seasons/${seasonId}/prep/action`, {
+          token,
+          body: { actionId: 'tactic_signature_drill', targetSide: 'attack', targetTacticIndex: 99 },
+        })
+      ).status,
+      400
+    );
+
+    // Invalid dynamic event option -> 400
+    assert.equal(
+      (await api(app, 'POST', `/api/seasons/${seasonId}/prep/event`, { token, body: { optionId: '' } })).status,
+      400
+    );
+    assert.equal(
+      (await api(app, 'POST', `/api/seasons/${seasonId}/prep/event`, { token, body: { optionId: 'nonexistent-opt' } })).status,
+      400
+    );
+
+    // Invalid customAwayRef -> 400
+    assert.equal(
+      (
+        await api(app, 'POST', `/api/seasons/${seasonId}/matches`, {
+          token,
+          body: { customAwayRef: { awayTeamType: 'custom_sandbox', rosterSnapshot: { players: [] } } },
+        })
+      ).status,
+      400
+    );
+
+    // Create normal match
+    let match = (await api(app, 'POST', `/api/seasons/${seasonId}/matches`, { token, body: {} })).body;
+    const matchId: string = match.id;
+
+    // Invalid veto mapId / side -> 400
+    assert.equal(
+      (await api(app, 'POST', `/api/matches/${matchId}/veto`, { token, body: { mapId: 'not_a_map' } })).status,
+      400
+    );
+    assert.equal(
+      (await api(app, 'POST', `/api/matches/${matchId}/veto`, { token, body: { side: 'mid' } })).status,
+      400
+    );
+
+    // Finish veto
+    while (match.status === 'veto') {
+      const step = match.vetoState.steps[match.vetoState.stepIndex];
+      const used = new Set([...match.vetoState.banned.map((b: any) => b.mapId), ...match.vetoState.picked.map((p: any) => p.mapId)]);
+      const nextMap = match.vetoState.pool.find((x: string) => !used.has(x));
+      match = (
+        await api(app, 'POST', `/api/matches/${matchId}/veto`, {
+          token,
+          body: step.action === 'ban' || step.action === 'pick' ? { mapId: nextMap } : { side: 'attack' },
+        })
+      ).body;
+    }
+
+    // Invalid agents / priorities on match prep -> 400
+    assert.equal(
+      (
+        await api(app, 'PUT', `/api/matches/${matchId}/prep`, {
+          token,
+          body: { mapIndex: 0, agents: ['捷风', '捷风', '幽影', '猎枭', '奇乐'] },
+        })
+      ).status,
+      400
+    );
+    assert.equal(
+      (
+        await api(app, 'PUT', `/api/matches/${matchId}/prep`, {
+          token,
+          body: { mapIndex: 0, priorities: { attack: [0, 0, 2, 3, 4], defense: [0, 1, 2, 3, 4] } },
+        })
+      ).status,
+      400
+    );
+
+    // Custom agent change -> resetRecommended: true restores recommended composition
+    const initialRecommended = [...match.mapPreps[0].homeAgents];
+    const customAgents = ['雷兹', '炼狱', '斯凯', '贤者', '尚勃勒'];
+    const customPrep = await api(app, 'PUT', `/api/matches/${matchId}/prep`, {
+      token,
+      body: { mapIndex: 0, agents: customAgents },
+    });
+    assert.equal(customPrep.status, 200);
+    assert.deepEqual(customPrep.body.mapPreps[0].homeAgents, customAgents);
+
+    const resetPrep = await api(app, 'PUT', `/api/matches/${matchId}/prep`, {
+      token,
+      body: { mapIndex: 0, resetRecommended: true },
+    });
+    assert.equal(resetPrep.status, 200);
+    assert.deepEqual(resetPrep.body.mapPreps[0].homeAgents, initialRecommended);
+
+    await api(app, 'PUT', `/api/matches/${matchId}/prep`, { token, body: { startLive: true } });
+
+    // Invalid timeout economyDirective -> 400
+    assert.equal(
+      (await api(app, 'POST', `/api/matches/${matchId}/timeout`, { token, body: { economyDirective: 'yolo' } })).status,
+      400
+    );
+
+    // Concurrent advanceMatch safety: fire 4 parallel round/step calls on the same match -> serialized cleanly!
+    const concurrentSteps = await Promise.all([
+      api(app, 'POST', `/api/matches/${matchId}/round/step`, { token }),
+      api(app, 'POST', `/api/matches/${matchId}/round/step`, { token }),
+      api(app, 'POST', `/api/matches/${matchId}/round/step`, { token }),
+      api(app, 'POST', `/api/matches/${matchId}/round/step`, { token }),
+    ]);
+    assert.ok(concurrentSteps.every((r) => r.status === 200));
+    const roundNums = concurrentSteps.map((r) => r.body.newRounds[0].round).sort((a, b) => a - b);
+    assert.deepEqual(roundNums, [1, 2, 3, 4]);
+
+    // Verify summary_json fast path is populated in DB & used by getMatchView
+    const roundRow = app.db.sqlite
+      .prepare('SELECT summary_json, event_count FROM match_rounds WHERE match_id = ? AND map_index = 0 AND round_number = 1')
+      .get(matchId) as { summary_json: string | null; event_count: number | null };
+    assert.ok(roundRow.summary_json && roundRow.summary_json.length > 0);
+    assert.equal(typeof roundRow.event_count, 'number');
+    // Corrupt frame_json on round 1 to prove getMatchView reads summary_json without parsing frame_json!
+    app.db.sqlite
+      .prepare("UPDATE match_rounds SET frame_json = 'NOT_JSON' WHERE match_id = ? AND map_index = 0 AND round_number = 1")
+      .run(matchId);
+    const viewFast = await api(app, 'GET', `/api/matches/${matchId}`, { token });
+    assert.equal(viewFast.status, 200);
+    assert.equal(viewFast.body.roundsByMap['0'][0].round, 1);
+
+    // Step to round 12 -> apply halftime once succeeds, second halftime on same map rejected with 409
+    for (let i = 4; i < 12; i++) {
+      const r = await api(app, 'POST', `/api/matches/${matchId}/round/step`, { token });
+      assert.equal(r.status, 200);
+    }
+    const half1 = await api(app, 'POST', `/api/matches/${matchId}/halftime`, {
+      token,
+      body: { economyDirective: 'force' },
+    });
+    assert.equal(half1.status, 200);
+    const half2 = await api(app, 'POST', `/api/matches/${matchId}/halftime`, {
+      token,
+      body: { economyDirective: 'save' },
+    });
+    assert.equal(half2.status, 409);
+    assert.equal(half2.body.error.code, 'HALFTIME_ALREADY_APPLIED');
+  } finally {
+    await app.close();
+  }
+});
+
+test('worker pool: NaN size fallback, backpressure 503, and timeout worker termination & slot recovery', async () => {
+  // 1. NaN size falls back safely to 2 workers (never 0)
+  const nanPool = new SpatialWorkerPool(Number('abc'));
+  try {
+    assert.equal(nanPool.stats().workers, 2);
+  } finally {
+    await nanPool.shutdown();
+  }
+
+  // 2. Timeout terminates hung worker and replaces slot so subsequent jobs succeed immediately!
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'val-mgr-worker-'));
+  const mockWorkerPath = path.join(tmpDir, 'mock-worker.mjs');
+  fs.writeFileSync(
+    mockWorkerPath,
+    `
+import { parentPort } from 'node:worker_threads';
+parentPort.on('message', (task) => {
+  if (task.sessionKey === 'hang') {
+    // Intentionally hang forever to trigger worker timeout
+    return;
+  }
+  parentPort.postMessage({ jobId: task.jobId, ok: true, newRounds: [], scoreHome: 1, scoreAway: 0, matchOver: false, elapsedMs: 1 });
+});
+`,
+    'utf8'
+  );
+
+  const pool = new SpatialWorkerPool(1, 150, { maxQueueSize: 1, workerScript: mockWorkerPath });
+  try {
+    const dummyConfig = {} as any;
+    await assert.rejects(
+      () =>
+        pool.run({
+          mode: 'step',
+          sessionKey: 'hang',
+          config: dummyConfig,
+          expectedPriorRounds: 0,
+          adjustments: [],
+        }),
+      /超时/
+    );
+
+    // Slot must have been replaced and immediately handle a healthy task
+    assert.equal(pool.stats().workers, 1);
+    assert.equal(pool.stats().busy, 0);
+
+    const recovered = await pool.run({
+      mode: 'step',
+      sessionKey: 'healthy',
+      config: dummyConfig,
+      expectedPriorRounds: 0,
+      adjustments: [],
+    });
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.scoreHome, 1);
+  } finally {
+    await pool.shutdown();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

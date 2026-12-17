@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { MAP_IDS, type MapId } from '@val-manager/shared';
+import type { MapId } from '@val-manager/shared';
 import { OptimizedGeometryV2, distance2D, type Point2D } from '../geometry.ts';
 import { PREBAKED_DIR, prebakeMap, type MapEdge, type MapPost, type PrebakedMapArtifact } from './prebake.ts';
 
@@ -16,7 +16,6 @@ export interface LoadedMap {
   getSiteNode(siteKey: string): string;
   getNodeRegion(nodeId: string): string;
   getShortestPath(fromNode: string, toNode: string): string[];
-  getTravelSeconds(fromNode: string, toNode: string): number;
   pickPost(nodeId: string, preferredIndex?: number): MapPost;
 }
 
@@ -127,9 +126,6 @@ function createLoadedMap(data: PrebakedMapArtifact): LoadedMap {
     getShortestPath(fromNode: string, toNode: string): string[] {
       return computePath(fromNode, toNode).nodes.slice();
     },
-    getTravelSeconds(fromNode: string, toNode: string): number {
-      return computePath(fromNode, toNode).seconds;
-    },
     pickPost(nodeId: string, preferredIndex = 0): MapPost {
       const list = postsByNode.get(nodeId);
       if (list && list.length > 0) {
@@ -153,14 +149,6 @@ export function loadPrebakedMap(mapId: MapId, dir = PREBAKED_DIR): LoadedMap {
   const loaded = createLoadedMap(data);
   mapCache.set(mapId, loaded);
   return loaded;
-}
-
-export function clearMapCache(): void {
-  mapCache.clear();
-}
-
-export function listSupportedMaps(): readonly MapId[] {
-  return MAP_IDS;
 }
 
 export function getPlantPoint(map: LoadedMap, siteKey: string): Point2D {

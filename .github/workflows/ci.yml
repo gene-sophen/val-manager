@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -22,7 +25,9 @@ jobs:
           cache: 'npm'
       - name: Install workspace dependencies
         run: npm ci
-      - name: Typecheck and build React web frontend
+      - name: Typecheck all TypeScript packages and apps
+        run: npm run typecheck
+      - name: Build React web frontend
         run: npm run build:web
       - name: Run fullstack unit and E2E tests
         run: npm run test:all

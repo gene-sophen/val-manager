@@ -1,46 +1,40 @@
-export type Region = 'CN' | 'AMER' | 'EMEA' | 'PAC';
-export type CardTier = '铜' | '银' | '金' | '钻';
-export type AgentRole = 'duelist' | 'controller' | 'initiator' | 'sentinel';
-export type MapId = 'ascent' | 'sunset' | 'split' | 'haven' | 'lotus' | 'breeze' | 'summit' | 'abyss' | 'fracture';
-export type Side = 'attack' | 'defense';
-export type EconomyDirective = 'normal' | 'force' | 'save';
-export type WatchMode = 'summary' | 'highlights' | 'full';
+export type {
+  AgentRole,
+  CardTier,
+  EconomyDirective,
+  MapId,
+  MatchReviewSummary,
+  PlayerBoxScore,
+  PlayerCard,
+  Region,
+  RoundFrameEvent,
+  Side,
+  TacticalPriorities,
+  WatchMode,
+} from '../../../packages/shared/src/types.ts';
 
-export interface PlayerCard {
-  cardId: string;
-  playerId: string;
-  name: string;
-  team: string;
-  region: Region;
-  tier: CardTier;
-  AIM: number;
-  SYN: number;
-  SEN: number;
-  TOT: number;
-  rating: number;
-  agents: string[];
-  igl: boolean;
-  cut?: string;
-  trait?: string | null;
-  moment?: string | null;
-  portraitFile: string;
-  logoFile: string;
-}
+export {
+  AGENT_ROLES,
+  getAgentRole,
+  TACTIC_NAMES,
+  type MapMeta,
+} from '../../../packages/shared/src/constants.ts';
 
-export interface TacticalPriorities {
-  attack: [number, number, number, number, number];
-  defense: [number, number, number, number, number];
-}
-
-export interface DecisionAttribution {
-  id: string;
-  category: string;
-  round?: number;
-  title: string;
-  detail: string;
-  impact: 'positive' | 'negative' | 'neutral';
-  deltaHint?: string;
-}
+import type {
+  AgentRole,
+  CoachStats,
+  DecisionAttribution,
+  EconomyDirective,
+  MapId,
+  MatchReviewSummary,
+  PlayerCard,
+  Region,
+  RoundFrameEvent,
+  Side,
+  TacticalPriorities,
+  TeamStats,
+} from '../../../packages/shared/src/types.ts';
+import type { MapMeta } from '../../../packages/shared/src/constants.ts';
 
 export interface AuthUser {
   id: string;
@@ -50,7 +44,7 @@ export interface AuthUser {
 }
 
 export interface CareerProfile {
-  coach: { 战术: number; 临场: number; 声望: number };
+  coach: CoachStats;
   mapCoach: Record<MapId, number>;
   familiarity: Record<string, number>;
   unlockedCardIds: string[];
@@ -101,17 +95,6 @@ export interface StagePrepItem {
   tradeoffSummary: string;
 }
 
-export interface MapMeta {
-  id: MapId;
-  name: string;
-  enName: string;
-  sites: number;
-  attackBaseline: number;
-  sideBiasLabel: '偏攻' | '均衡' | '偏防';
-  metaAgents: string[];
-  visualAsset: string;
-}
-
 export interface CatalogResponse {
   rulesVersion: string;
   clubs: Array<{
@@ -120,8 +103,8 @@ export interface CatalogResponse {
     kickoffSeed: number;
     bye: boolean;
     styleTag: string;
-    initialTeam: { 羁绊: number; 状态: number; 熟练: number };
-    initialCoach: { 战术: number; 临场: number; 声望: number };
+    initialTeam: TeamStats;
+    initialCoach: CoachStats;
     strongMaps: [MapId, MapId];
   }>;
   maps: Record<MapId, MapMeta>;
@@ -130,6 +113,40 @@ export interface CatalogResponse {
   stagePrepCatalog: StagePrepItem[];
   counts: { normalCards: number; diamondCards: number };
   cards: PlayerCard[];
+}
+
+export interface StageResultRecord {
+  stageIndex: number;
+  stageId?: string;
+  stageName?: string;
+  rank: number;
+  pointsGain: number;
+  qualified?: boolean;
+  [key: string]: unknown;
+}
+
+export interface MapSettlementSummary {
+  coachTacticsDelta: number;
+  coachClutchDelta: number;
+  mapCoachDelta: number;
+  [key: string]: unknown;
+}
+
+export interface LegacyImportSummary {
+  importedUnlockedCount: number;
+  importedFamiliarityCount: number;
+  [key: string]: unknown;
+}
+
+export interface PrepActionResult {
+  attribution: DecisionAttribution;
+  deltas?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+export interface EventOutcomeResult {
+  attribution: DecisionAttribution;
+  [key: string]: unknown;
 }
 
 export interface SeasonView {
@@ -144,8 +161,8 @@ export interface SeasonView {
   activeMaps: MapId[];
   roster: PlayerCard[];
   rosterValidation: RosterValidation | null;
-  team: { 羁绊: number; 状态: number; 熟练: number };
-  coach: { 战术: number; 临场: number; 声望: number };
+  team: TeamStats;
+  coach: CoachStats;
   mapKnowledge: Record<MapId, number>;
   tacticalProfile: {
     attack: [number, number, number, number, number];
@@ -165,14 +182,18 @@ export interface SeasonView {
   draftLineupsByPack?: Record<string, string[]>;
   reinforcePack: GeneratedPack | null;
   championshipPoints: number;
-  stageResults: Array<Record<string, any>>;
+  stageResults: StageResultRecord[];
   missedMastersCatchup: boolean;
   iglPlayerId: string | null;
   stagePrep: {
     budgetTotal: number;
     pointsSpent: number;
     pointsRemaining: number;
-    actions: Array<{ req: any; deltas: Record<string, any>; attribution: DecisionAttribution }>;
+    actions: Array<{
+      req: Record<string, unknown>;
+      deltas: Record<string, unknown>;
+      attribution: DecisionAttribution;
+    }>;
     event: {
       id: string;
       title: string;
@@ -216,42 +237,7 @@ export interface RoundFrameSummary {
   timeoutActive: boolean;
   attributions: DecisionAttribution[];
   eventCount?: number;
-  events?: Array<{ t: number; type: string; [key: string]: any }>;
-}
-
-export interface MatchReviewSummary {
-  mapId: MapId;
-  scoreHome: number;
-  scoreAway: number;
-  won: boolean;
-  halves: { attackWon: number; attackLost: number; defenseWon: number; defenseLost: number };
-  conversions: {
-    pistolWon: number;
-    pistolTotal: number;
-    openingDuelWins: number;
-    openingDuelTotal: number;
-    plantWon: number;
-    plantTotal: number;
-    defuseWon: number;
-    defuseTotal: number;
-    thriftyWins: number;
-  };
-  tacticStats: Array<{
-    side: Side;
-    ownTacticName: string;
-    wins: number;
-    losses: number;
-    bestAgainst?: string;
-    worstAgainst?: string;
-  }>;
-  timeoutImpacts: Array<{
-    roundCalled: number;
-    beforeWinRate: number;
-    afterWinRate: number;
-    summary: string;
-  }>;
-  cardHighlights: Array<{ playerName: string; kind: 'trait' | 'moment'; name: string; count: number }>;
-  attributions: DecisionAttribution[];
+  events?: RoundFrameEvent[];
 }
 
 export interface MatchView {
@@ -267,7 +253,7 @@ export interface MatchView {
     name: string;
     region: Region;
     players: PlayerCard[];
-    coach: { 战术: number; 临场: number; 声望: number };
+    coach: CoachStats;
     mapKnowledge: Record<MapId, number>;
     tacticalProfile: { attack: number[]; defense: number[] };
   };
@@ -310,10 +296,13 @@ export interface MatchView {
   reviews: MatchReviewSummary[];
 }
 
-export const TACTIC_NAMES: Record<Side, readonly string[]> = {
-  attack: ['爆弹强攻', '默认控图', '佯攻转点', '分路渗透', '接触反打'],
-  defense: ['前压争夺', '分区控图', '诱敌设伏', '侧翼绕后', '稳守反清'],
-};
+export interface StepRoundResponse {
+  newRounds: RoundFrameSummary[];
+  mapReview: MatchReviewSummary | null;
+  mapSettlement: MapSettlementSummary | null;
+  seriesCompleted: boolean;
+  match: MatchView;
+}
 
 export const TACTIC_HINTS: Record<Side, readonly string[]> = {
   attack: ['克前压 / 惧设伏', '克设伏 / 惧前压', '克控图 / 惧绕后', '克反清 / 惧控图', '克绕后 / 惧反清'],
@@ -325,11 +314,4 @@ export const ROLE_LABELS: Record<AgentRole, string> = {
   controller: '控场',
   initiator: '先锋',
   sentinel: '哨位',
-};
-
-export const AGENT_ROLES: Record<AgentRole, readonly string[]> = {
-  duelist: ['捷风', '雷兹', '霓虹', '壹决', '不死鸟', '夜露', '芮娜'],
-  controller: ['幽影', '炼狱', '蝰蛇', '星礈', '哈泊', '暮蝶'],
-  initiator: ['猎枭', '铁臂', '斯凯', 'K/O', '盖可', '黑梦', '钛狐', '禁灭'],
-  sentinel: ['零', '奇乐', '尚勃勒', '贤者', '钢锁', '薇丝', '幻棱', '迷核'],
 };

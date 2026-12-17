@@ -110,24 +110,33 @@ export function buildTacticalIntent(
   const otherSite = otherSites.length ? rng.pick(otherSites) : targetSite;
   const targetDef = tp.sites[targetSite]!;
   const otherDef = tp.sites[otherSite]!;
-  const midNode = tp.mid || 'mid';
+  const midNode = map.id === 'fracture' ? (targetSite === 'A' ? 'a_link' : 'b_link') : (tp.mid || 'mid');
+
+  const safeAtkRoute = (route: string[]): string[] => {
+    // Fix Breeze B t=0 direct LOS firing squad: stage behind mid_cannon before peeking b_main -> b_site
+    if (map.id === 'breeze' && route[0] === 'b_main') {
+      return ['mid_cannon', ...route];
+    }
+    return route.slice();
+  };
 
   if (side === 'attack') {
     const atk = family as AttackTactic;
+    const targetMain = safeAtkRoute(targetDef.main);
+    const targetAlt = safeAtkRoute(targetDef.alternate);
+    const otherMain = safeAtkRoute(otherDef.main);
+
     if (atk === 'rush') {
-      const splitFracture = map.id === 'fracture';
-      const routes = splitFracture
-        ? [targetDef.main, targetDef.main, targetDef.main, targetDef.alternate, targetDef.alternate]
-        : Array.from({ length: 5 }, () => targetDef.main);
+      const routes = Array.from({ length: 5 }, () => targetMain);
       return {
         family: atk,
         side,
         targetSite,
-        roles: splitFracture ? ['entry', 'entry', 'entry', 'pinch', 'pinch'] : ['entry', 'entry', 'trade', 'support', 'support'],
+        roles: ['entry', 'entry', 'trade', 'support', 'support'],
         homes: routes.map((r) => r[0]!),
         routes,
-        contactSec: 5,
-        commitSec: 10,
+        contactSec: 4,
+        commitSec: 9,
         utilPosture: 0.92,
         walkApproach: false,
         retakeUtilityReserve: false,
@@ -136,8 +145,8 @@ export function buildTacticalIntent(
 
     if (atk === 'fake') {
       // 1-2 decoys make real noise & utility on fakeSite; 3-4 hit realSite (otherSite)
-      const decoyRoute = targetDef.main.slice(0, Math.max(1, targetDef.main.length - 1));
-      const realRoute = otherDef.main;
+      const decoyRoute = targetMain.slice(0, Math.max(1, targetMain.length - 1));
+      const realRoute = otherMain;
       return {
         family: atk,
         side,
@@ -146,8 +155,8 @@ export function buildTacticalIntent(
         roles: ['decoy', 'decoy', 'hit', 'hit', 'hit'],
         homes: [decoyRoute[0]!, decoyRoute[0]!, realRoute[0]!, realRoute[0]!, realRoute[0]!],
         routes: [decoyRoute, decoyRoute, realRoute, realRoute, realRoute],
-        contactSec: 12,
-        commitSec: 25,
+        contactSec: 6,
+        commitSec: 13,
         utilPosture: 0.72,
         walkApproach: false,
         retakeUtilityReserve: false,
@@ -155,17 +164,17 @@ export function buildTacticalIntent(
     }
 
     if (atk === 'lurk') {
-      const hitRoute = targetDef.main;
-      const lurkRoute = [...otherDef.main, ...otherDef.defense.slice(1)];
+      const hitRoute = targetMain;
+      const lurkRoute = [...otherMain, ...otherDef.defense.slice(1)];
       return {
         family: atk,
         side,
         targetSite,
         roles: ['hit', 'hit', 'hit', 'hit', 'lurk'],
-        homes: [hitRoute[0]!, hitRoute[0]!, hitRoute[0]!, hitRoute[0]!, otherDef.main[0]!],
+        homes: [hitRoute[0]!, hitRoute[0]!, hitRoute[0]!, hitRoute[0]!, otherMain[0]!],
         routes: [hitRoute, hitRoute, hitRoute, hitRoute, lurkRoute],
-        contactSec: 16,
-        commitSec: 28,
+        contactSec: 8,
+        commitSec: 14,
         utilPosture: 0.48,
         walkApproach: true,
         retakeUtilityReserve: false,
@@ -174,17 +183,15 @@ export function buildTacticalIntent(
 
     if (atk === 'contact') {
       // Distinct from mid: silent dry-walk main + alternate pinch, low pre-contact utility, explosive late burst
-      const mainRoute = targetDef.main;
-      const altRoute = targetDef.alternate;
       return {
         family: atk,
         side,
         targetSite,
         roles: ['contact', 'contact', 'contact', 'pinch', 'pinch'],
-        homes: [mainRoute[0]!, mainRoute[0]!, mainRoute[0]!, altRoute[0]!, altRoute[0]!],
-        routes: [mainRoute, mainRoute, mainRoute, altRoute, altRoute],
-        contactSec: 18,
-        commitSec: 27,
+        homes: [targetMain[0]!, targetMain[0]!, targetMain[0]!, targetAlt[0]!, targetAlt[0]!],
+        routes: [targetMain, targetMain, targetMain, targetAlt, targetAlt],
+        contactSec: 9,
+        commitSec: 14,
         utilPosture: 0.28,
         walkApproach: true,
         retakeUtilityReserve: false,
@@ -192,17 +199,15 @@ export function buildTacticalIntent(
     }
 
     // default: 'mid' — 3 mid-split + 2 main pinch
-    const altRoute = targetDef.alternate;
-    const mainRoute = targetDef.main;
     return {
       family: 'mid',
       side,
       targetSite,
       roles: ['mid', 'mid', 'mid', 'flank', 'flank'],
-      homes: [altRoute[0]!, altRoute[0]!, altRoute[0]!, mainRoute[0]!, mainRoute[0]!],
-      routes: [altRoute, altRoute, altRoute, mainRoute, mainRoute],
-      contactSec: 13,
-      commitSec: 24,
+      homes: [targetAlt[0]!, targetAlt[0]!, targetAlt[0]!, targetMain[0]!, targetMain[0]!],
+      routes: [targetAlt, targetAlt, targetAlt, targetMain, targetMain],
+      contactSec: 6,
+      commitSec: 12,
       utilPosture: 0.62,
       walkApproach: false,
       retakeUtilityReserve: false,
@@ -213,6 +218,13 @@ export function buildTacticalIntent(
   const def = family as DefenseTactic;
   const baseHomes = (tp.holdHomes ?? []).slice(0, 5);
   while (baseHomes.length < 5) baseHomes.push(map.data.spawns.def);
+  // Bring Fracture's ct_spawn rotator forward to a_link/b_link for tighter site coverage
+  if (map.id === 'fracture') {
+    const ctIdx = baseHomes.indexOf('ct_spawn');
+    if (ctIdx >= 0) {
+      baseHomes[ctIdx] = targetSite === 'A' ? 'a_link' : 'b_link';
+    }
+  }
 
   const targetSiteNode = map.getSiteNode(targetSite);
   const otherSiteNode = map.getSiteNode(otherSite);
@@ -238,7 +250,7 @@ export function buildTacticalIntent(
       roles: ['push', 'push', 'anchor', 'anchor', 'support'],
       homes,
       routes,
-      contactSec: 4,
+      contactSec: 5,
       commitSec: 12,
       utilPosture: 0.78,
       walkApproach: false,

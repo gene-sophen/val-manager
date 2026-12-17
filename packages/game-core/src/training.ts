@@ -29,8 +29,8 @@ export const STAGE_PREP_CATALOG: readonly StagePrepCatalogItem[] = [
     id: 'player_stat_focus',
     pillar: 'player',
     title: '个人定向特训',
-    gainSummary: '指定选手本赛年指定三维 +5（仅本赛年生效）',
-    tradeoffSummary: '高强度单练略耗团队体能（团队状态 -3），当次不拓展特工池',
+    gainSummary: '指定选手本赛年主属性 +6、副属性 +2（仅本赛年生效）',
+    tradeoffSummary: '单练略耗体能（团队状态 -1），当次不拓展特工池',
   },
   {
     id: 'player_agent_expand',
@@ -43,15 +43,15 @@ export const STAGE_PREP_CATALOG: readonly StagePrepCatalogItem[] = [
     id: 'team_bond_retreat',
     pillar: 'team',
     title: '凝聚团建破冰',
-    gainSummary: '队伍羁绊 +10、团队状态 +8（引援/连败后极佳止血）',
-    tradeoffSummary: '减少战术演练，队伍熟练小降 -2',
+    gainSummary: '队伍羁绊 +7、团队状态 +6（高分递减，引援/连败后止血）',
+    tradeoffSummary: '减少战术演练，队伍熟练小降 -3',
   },
   {
     id: 'team_intense_scrim',
     pillar: 'team',
     title: '魔鬼高压合练',
-    gainSummary: '队伍熟练 +10、队伍羁绊 +5',
-    tradeoffSummary: '高强度合练带来疲劳（团队状态 -8）',
+    gainSummary: '队伍熟练 +8、队伍羁绊 +3（高分递减）',
+    tradeoffSummary: '高强度合练带来明显疲劳（团队状态 -9）',
   },
   {
     id: 'map_signature_drill',
@@ -72,7 +72,7 @@ export const STAGE_PREP_CATALOG: readonly StagePrepCatalogItem[] = [
     pillar: 'tactics',
     title: '招牌战术专精',
     gainSummary: '指定攻/防战术熟练 +10（养成 80+ 招牌体系）',
-    tradeoffSummary: '队伍风格明显偏科：同侧最疏于演练的战术熟练 -3',
+    tradeoffSummary: '队伍风格明显偏科：同侧另一常用战术熟练 -3',
   },
   {
     id: 'coach_tactics_study',
@@ -91,7 +91,7 @@ export const STAGE_PREP_CATALOG: readonly StagePrepCatalogItem[] = [
 ];
 
 /**
- * Zero-extra-combat-time 2-choice Dynamic Events (3-second decision, real trade-offs).
+ * Zero-extra-combat-time 2-choice Dynamic Events (18 varied events, 14 all-CN + 4 import-specific).
  */
 export const DYNAMIC_EVENTS: readonly DynamicEventDef[] = [
   {
@@ -104,14 +104,14 @@ export const DYNAMIC_EVENTS: readonly DynamicEventDef[] = [
       {
         id: 'bond-first',
         label: '暂停战术课，先做双语破冰团建',
-        tradeoffSummary: '羁绊 +10、状态 +4，但队伍熟练 -4',
-        effects: { bond: 10, form: 4, mastery: -4 },
+        tradeoffSummary: '羁绊 +8、状态 +4，但队伍熟练 -4',
+        effects: { bond: 8, form: 4, mastery: -4 },
       },
       {
         id: 'force-drills',
         label: '高压加练统一战术口令',
-        tradeoffSummary: '队伍熟练 +8，但状态 -8、羁绊 -2',
-        effects: { mastery: 8, form: -8, bond: -2 },
+        tradeoffSummary: '队伍熟练 +7，但状态 -7、羁绊 -2',
+        effects: { mastery: 7, form: -7, bond: -2 },
       },
     ],
   },
@@ -144,7 +144,7 @@ export const DYNAMIC_EVENTS: readonly DynamicEventDef[] = [
       {
         id: 'greenlight-star',
         label: '批准放权，让他主导首接触',
-        tradeoffSummary: '核心下场 AIM +6、状态 +4，但团队羁绊 -4',
+        tradeoffSummary: '核心下场 AIM +6（仅下场）、状态 +4，但团队羁绊 -4',
         effects: { playerAimNextMatch: 6, form: 4, bond: -4 },
       },
       {
@@ -205,14 +205,256 @@ export const DYNAMIC_EVENTS: readonly DynamicEventDef[] = [
       {
         id: 'team-dinner',
         label: '组织全队聚餐拉近距离',
-        tradeoffSummary: '羁绊 +8、状态 +6，熟练不变',
-        effects: { bond: 8, form: 6 },
+        tradeoffSummary: '羁绊 +7、状态 +6，熟练不变',
+        effects: { bond: 7, form: 6 },
       },
       {
         id: 'secret-strat',
         label: '加练一套秘密防守联动',
         tradeoffSummary: '熟练 +6、全图战力 +2，但状态 -5',
         effects: { mastery: 6, mapKnowledgeDelta: 2, form: -5 },
+      },
+    ],
+  },
+  {
+    id: 'patch-utility-meta',
+    title: '版本道具机制小幅更新',
+    prompt: '赛前热修调整了部分烟雾与闪光持续时间，是否立刻重构全队道具同步时间轴？',
+    tag: 'tactics',
+    options: [
+      {
+        id: 'rebuild-timings',
+        label: '连夜重绘道具同步时间轴',
+        tradeoffSummary: '队伍熟练 +6、教练战术 +2，但全队略显疲惫（状态 -5）',
+        effects: { mastery: 6, coachTactics: 2, form: -5 },
+      },
+      {
+        id: 'keep-comfort',
+        label: '沿用熟悉体系微调手感',
+        tradeoffSummary: '团队状态 +5、羁绊 +3，版本红利略弱',
+        effects: { form: 5, bond: 3 },
+      },
+    ],
+  },
+  {
+    id: 'academy-sparring',
+    title: '青训二队高强度模拟赛',
+    prompt: '青训队模仿了我们下个对手的招牌打法，教练打算怎么利用这场内部演练？',
+    tag: 'scrim',
+    options: [
+      {
+        id: 'counter-drill',
+        label: '专攻反制演练，反复复盘首杀站位',
+        tradeoffSummary: '全图战力均值 +2.5、教练临场 +3，状态 -4',
+        effects: { mapKnowledgeDelta: 2.5, coachClutch: 3, form: -4 },
+      },
+      {
+        id: 'confidence-sweep',
+        label: '主打快节奏提振手感与队内氛围',
+        tradeoffSummary: '团队状态 +6、羁绊 +4，熟练 -2',
+        effects: { form: 6, bond: 4, mastery: -2 },
+      },
+    ],
+  },
+  {
+    id: 'igl-calling-debate',
+    title: '中期转点指挥权分歧',
+    prompt: '队内指挥与副指挥在中后期提速时机上意见不一，复盘室气氛微妙。',
+    tag: 'tactics',
+    options: [
+      {
+        id: 'single-voice',
+        label: '明确主指挥绝对权威，统一执行',
+        tradeoffSummary: '队伍熟练 +6、教练战术 +2，但队内氛围略紧（羁绊 -3）',
+        effects: { mastery: 6, coachTactics: 2, bond: -3 },
+      },
+      {
+        id: 'co-calling',
+        label: '建立双核报点协作机制',
+        tradeoffSummary: '羁绊 +6、教练临场 +2，熟练小幅磨合（-2）',
+        effects: { bond: 6, coachClutch: 2, mastery: -2 },
+      },
+    ],
+  },
+  {
+    id: 'sponsor-fan-day',
+    title: '主场粉丝见面与商业活动',
+    prompt: '俱乐部在赛前收到赞助商联合粉丝活动邀请，人气与训练时间难以兼得。',
+    tag: 'media',
+    options: [
+      {
+        id: 'attend-fans',
+        label: '全员亮相回馈粉丝支持',
+        tradeoffSummary: '教练声望 +6、羁绊 +3，状态消耗 -4',
+        effects: { prestige: 6, bond: 3, form: -4 },
+      },
+      {
+        id: 'send-video',
+        label: '录制祝福视频，全队照常训练',
+        tradeoffSummary: '队伍熟练 +4、全图战力均值 +1.5，声望 -1',
+        effects: { mastery: 4, mapKnowledgeDelta: 1.5, prestige: -1 },
+      },
+    ],
+  },
+  {
+    id: 'physio-recovery-camp',
+    title: '赛中体能与腕部理疗评估',
+    prompt: '连轴转赛程让队员手腕与肩颈负荷上升，队医建议腾出半日做深度康复。',
+    tag: 'fatigue',
+    options: [
+      {
+        id: 'full-recovery',
+        label: '采纳队医建议，彻底理疗放松',
+        tradeoffSummary: '团队状态 +9、羁绊 +2，但略微影响手感连贯（熟练 -3）',
+        effects: { form: 9, bond: 2, mastery: -3 },
+      },
+      {
+        id: 'light-stretch',
+        label: '仅做简短拉伸，继续打满训练赛',
+        tradeoffSummary: '队伍熟练 +5、全图战力 +1.5，状态 -5',
+        effects: { mastery: 5, mapKnowledgeDelta: 1.5, form: -5 },
+      },
+    ],
+  },
+  {
+    id: 'pistol-round-lab',
+    title: '手枪局与强起局专项实验',
+    prompt: '数据分析师发现手枪局胜率能直接撬动整张图的经济雪球，是否立项特训？',
+    tag: 'tactics',
+    options: [
+      {
+        id: 'pistol-lab',
+        label: '设计两套针对性手枪局爆弹套路',
+        tradeoffSummary: '教练战术 +3、队伍熟练 +4，但常规图磨合略减（状态 -3）',
+        effects: { coachTactics: 3, mastery: 4, form: -3 },
+      },
+      {
+        id: 'aim-dm-warmup',
+        label: '改成高强度死斗对枪热身',
+        tradeoffSummary: '核心下场 AIM +4（仅下场）、团队状态 +4，羁绊 -2',
+        effects: { playerAimNextMatch: 4, form: 4, bond: -2 },
+      },
+    ],
+  },
+  {
+    id: 'ranked-tilt-rumor',
+    title: '主力选手排位连败心态波动',
+    prompt: '有主力选手昨晚天梯连败情绪低落，训练赛里也开始变得保守犹豫。',
+    tag: 'star',
+    options: [
+      {
+        id: 'coach-talk',
+        label: '教练一对一心理疏导并集体减压',
+        tradeoffSummary: '团队状态 +7、羁绊 +4，消耗半场战术复盘（熟练 -2）',
+        effects: { form: 7, bond: 4, mastery: -2 },
+      },
+      {
+        id: 'structured-roles',
+        label: '用更清晰的站位分工帮他找回确定性',
+        tradeoffSummary: '队伍熟练 +5、教练临场 +2，状态 -2',
+        effects: { mastery: 5, coachClutch: 2, form: -2 },
+      },
+    ],
+  },
+  {
+    id: 'scrim-leak-scare',
+    title: '训练赛录像疑似外泄风波',
+    prompt: '圈内传出我们近期默认控图习惯被对手摸透，是否临时准备反套路？',
+    tag: 'scrim',
+    options: [
+      {
+        id: 'anti-strat-trap',
+        label: '将计就计，设计针对性诱敌反打',
+        tradeoffSummary: '教练临场 +4、教练战术 +2，但全队精神紧绷（状态 -5）',
+        effects: { coachClutch: 4, coachTactics: 2, form: -5 },
+      },
+      {
+        id: 'trust-fundamentals',
+        label: '不为谣言所动，稳抓自身基本功',
+        tradeoffSummary: '队伍熟练 +4、羁绊 +4',
+        effects: { mastery: 4, bond: 4 },
+      },
+    ],
+  },
+  {
+    id: 'arena-stage-rehearsal',
+    title: '主舞台灯光与隔音棚彩排',
+    prompt: '线下大场馆麦克风隔音与现场欢呼节奏与基地不同，是否提前加练临场口令？',
+    tag: 'media',
+    options: [
+      {
+        id: 'stage-comms',
+        label: '全员提前适应舞台噪声与暂停流程',
+        tradeoffSummary: '教练临场 +3、羁绊 +4，声望 +2，状态 -3',
+        effects: { coachClutch: 3, bond: 4, prestige: 2, form: -3 },
+      },
+      {
+        id: 'stay-base',
+        label: '留在基地多打两张地图实战训练',
+        tradeoffSummary: '全图战力均值 +2.5、队伍熟练 +3，声望 -1',
+        effects: { mapKnowledgeDelta: 2.5, mastery: 3, prestige: -1 },
+      },
+    ],
+  },
+  {
+    id: 'rookie-bold-callout',
+    title: '年轻队员提议激进前压体系',
+    prompt: '队内年轻选手提出一套大胆的防守前压夺图方案，风险高但收益诱人。',
+    tag: 'star',
+    options: [
+      {
+        id: 'embrace-aggression',
+        label: '鼓励创新，纳入下场战术备选',
+        tradeoffSummary: '核心下场 AIM +5（仅下场）、教练临场 +2，熟练磨合 -3',
+        effects: { playerAimNextMatch: 5, coachClutch: 2, mastery: -3 },
+      },
+      {
+        id: 'refine-safely',
+        label: '保留思路，先拆解成稳妥反清细节',
+        tradeoffSummary: '教练战术 +3、队伍熟练 +4，年轻队员略失锋芒（状态 -2）',
+        effects: { coachTactics: 3, mastery: 4, form: -2 },
+      },
+    ],
+  },
+  {
+    id: 'import-jetlag-care',
+    title: '海外外援作息与跨区适应',
+    prompt: '高密度赛程叠加饮食差异，外援近期夜间作息略微紊乱，需要教练协调安排。',
+    tag: 'import',
+    requiresImport: true,
+    options: [
+      {
+        id: 'adjust-schedule',
+        label: '调整上午训练时段并配齐后勤关怀',
+        tradeoffSummary: '团队状态 +7、羁绊 +5，教练声望 +2，熟练 -2',
+        effects: { form: 7, bond: 5, prestige: 2, mastery: -2 },
+      },
+      {
+        id: 'keep-strict-clock',
+        label: '维持统一军事化作息与高强度复盘',
+        tradeoffSummary: '队伍熟练 +6、教练战术 +2，状态 -6',
+        effects: { mastery: 6, coachTactics: 2, form: -6 },
+      },
+    ],
+  },
+  {
+    id: 'import-playbook-fusion',
+    title: '跨赛区战术理念碰撞',
+    prompt: '海外外援带来了他老东家的独特默认控图思路，与队内原有节奏存在差异。',
+    tag: 'import',
+    requiresImport: true,
+    options: [
+      {
+        id: 'fuse-styles',
+        label: '吸收跨赛区打法，升级全图理解',
+        tradeoffSummary: '全图战力均值 +3.5、教练战术 +3，磨合期羁绊 -3',
+        effects: { mapKnowledgeDelta: 3.5, coachTactics: 3, bond: -3 },
+      },
+      {
+        id: 'stick-cn-core',
+        label: '以本土快节奏为核心，外援补强细节',
+        tradeoffSummary: '羁绊 +5、团队状态 +4，战术创新略缓',
+        effects: { bond: 5, form: 4 },
       },
     ],
   },
@@ -260,6 +502,7 @@ export function applyStagePrepAction(
     case 'player_stat_focus': {
       const target = team.players.find((p) => p.playerId === req.targetPlayerId) ?? team.players[0]!;
       const stat = req.targetStat ?? 'AIM';
+      const secondaryStat: 'AIM' | 'SYN' | 'SEN' = stat === 'AIM' ? 'SEN' : stat === 'SYN' ? 'SEN' : 'SYN';
       const buff: SeasonalPlayerBuff = team.seasonalBuffs[target.playerId] ?? {
         playerId: target.playerId,
         aimBonus: 0,
@@ -268,23 +511,31 @@ export function applyStagePrepAction(
         extraAgents: [],
         trainedCount: 0,
       };
-      if (stat === 'AIM') buff.aimBonus = Math.min(12, buff.aimBonus + 5);
-      else if (stat === 'SYN') buff.synBonus = Math.min(12, buff.synBonus + 5);
-      else buff.senBonus = Math.min(12, buff.senBonus + 5);
+      if (stat === 'AIM') {
+        buff.aimBonus = Math.min(15, buff.aimBonus + 6);
+        buff.senBonus = Math.min(15, buff.senBonus + 2);
+      } else if (stat === 'SYN') {
+        buff.synBonus = Math.min(15, buff.synBonus + 6);
+        buff.senBonus = Math.min(15, buff.senBonus + 2);
+      } else {
+        buff.senBonus = Math.min(15, buff.senBonus + 6);
+        buff.synBonus = Math.min(15, buff.synBonus + 2);
+      }
       buff.trainedCount++;
       team.seasonalBuffs[target.playerId] = buff;
-      team.team.状态 = clamp(team.team.状态 - 3);
-      deltas[`${target.name}.${stat}`] = '+5 (本赛年)';
-      deltas['团队状态'] = -3;
+      team.team.状态 = clamp(team.team.状态 - 1);
+      deltas[`${target.name}.${stat}`] = '+6 (本赛年)';
+      deltas[`${target.name}.${secondaryStat}`] = '+2 (本赛年)';
+      deltas['团队状态'] = -1;
       return {
         deltas,
         attribution: {
           id: `prep:stat:${target.playerId}:${stat}`,
           category: 'training',
-          title: `特训奏效 · ${target.name} ${stat} +5`,
-          detail: `本赛年 ${target.name} 个人 ${stat} 强化生效（体能略耗，团队状态 -3）`,
+          title: `特训奏效 · ${target.name} ${stat} +6 / ${secondaryStat} +2`,
+          detail: `本赛年 ${target.name} 个人 ${stat} +6、${secondaryStat} +2 强化生效（团队状态 -1）`,
           impact: 'positive',
-          deltaHint: `${stat} +5 / 状态 -3`,
+          deltaHint: `${stat} +6 / ${secondaryStat} +2 / 状态 -1`,
         },
       };
     }
@@ -300,9 +551,10 @@ export function applyStagePrepAction(
         extraAgents: [],
         trainedCount: 0,
       };
-      if (!target.agents.includes(agent) && !buff.extraAgents.includes(agent)) {
-        buff.extraAgents.push(agent);
+      if (target.agents.includes(agent) || buff.extraAgents.includes(agent)) {
+        throw new Error(`选手 ${target.name} 已掌握特工【${agent}】，请选择其他未掌握特工`);
       }
+      buff.extraAgents.push(agent);
       buff.trainedCount++;
       team.seasonalBuffs[target.playerId] = buff;
       deltas[`${target.name}.新特工`] = agent;
@@ -320,41 +572,45 @@ export function applyStagePrepAction(
     }
 
     case 'team_bond_retreat': {
-      team.team.羁绊 = clamp(team.team.羁绊 + 10);
-      team.team.状态 = clamp(team.team.状态 + 8);
-      team.team.熟练 = clamp(team.team.熟练 - 2);
-      deltas['羁绊'] = 10;
-      deltas['状态'] = 8;
-      deltas['熟练'] = -2;
+      const bondGain = team.team.羁绊 >= 75 ? 5 : 7;
+      const formGain = 6;
+      team.team.羁绊 = clamp(team.team.羁绊 + bondGain);
+      team.team.状态 = clamp(team.team.状态 + formGain);
+      team.team.熟练 = clamp(team.team.熟练 - 3);
+      deltas['羁绊'] = bondGain;
+      deltas['状态'] = formGain;
+      deltas['熟练'] = -3;
       return {
         deltas,
         attribution: {
           id: 'prep:bond-retreat',
           category: 'training',
           title: '团建破冰完成',
-          detail: '团队化学反应与士气显著回升（羁绊 +10、状态 +8 / 熟练 -2）',
+          detail: `团队化学反应与士气回升（羁绊 +${bondGain}、状态 +${formGain} / 熟练 -3）`,
           impact: 'positive',
-          deltaHint: '羁绊 +10 / 状态 +8 / 熟练 -2',
+          deltaHint: `羁绊 +${bondGain} / 状态 +${formGain} / 熟练 -3`,
         },
       };
     }
 
     case 'team_intense_scrim': {
-      team.team.熟练 = clamp(team.team.熟练 + 10);
-      team.team.羁绊 = clamp(team.team.羁绊 + 5);
-      team.team.状态 = clamp(team.team.状态 - 8);
-      deltas['熟练'] = 10;
-      deltas['羁绊'] = 5;
-      deltas['状态'] = -8;
+      const masteryGain = team.team.熟练 >= 75 ? 5 : 8;
+      const bondGain = team.team.羁绊 >= 75 ? 2 : 3;
+      team.team.熟练 = clamp(team.team.熟练 + masteryGain);
+      team.team.羁绊 = clamp(team.team.羁绊 + bondGain);
+      team.team.状态 = clamp(team.team.状态 - 9);
+      deltas['熟练'] = masteryGain;
+      deltas['羁绊'] = bondGain;
+      deltas['状态'] = -9;
       return {
         deltas,
         attribution: {
           id: 'prep:intense-scrim',
           category: 'training',
           title: '魔鬼合练完成',
-          detail: '全队战术协同执行大幅提升，但高强度训练带来疲劳（熟练 +10、羁绊 +5 / 状态 -8）',
+          detail: `全队战术协同执行提升，但高强度训练带来疲劳（熟练 +${masteryGain}、羁绊 +${bondGain} / 状态 -9）`,
           impact: 'positive',
-          deltaHint: '熟练 +10 / 羁绊 +5 / 状态 -8',
+          deltaHint: `熟练 +${masteryGain} / 羁绊 +${bondGain} / 状态 -9`,
         },
       };
     }
@@ -413,15 +669,15 @@ export function applyStagePrepAction(
       const arr = team.tacticalProfile[side];
       const before = arr[idx]!;
       arr[idx] = clamp(before + 10);
-      // Style specialization trade-off: lowest other tactic on the same side drops -3
-      let weakestIdx = (idx + 1) % 5;
-      for (let i = 0; i < 5; i++) {
-        if (i !== idx && arr[i]! < arr[weakestIdx]!) weakestIdx = i;
-      }
-      arr[weakestIdx] = clamp(arr[weakestIdx]! - 3);
+      // Style specialization trade-off: subtract -3 from a meaningful rival tactic (>20, else highest >0)
+      const others = [0, 1, 2, 3, 4].filter((i) => i !== idx);
+      const activeRivals = others.filter((i) => arr[i]! > 20).sort((a, b) => arr[b]! - arr[a]!);
+      const fallbackRivals = others.filter((i) => arr[i]! > 0).sort((a, b) => arr[b]! - arr[a]!);
+      const rivalIdx = activeRivals[0] ?? fallbackRivals[0] ?? others[0]!;
+      arr[rivalIdx] = clamp(arr[rivalIdx]! - 3);
       team.tacticalProfile.origin = 'player-trained';
       const tName = TACTIC_NAMES[side][idx]!;
-      const wName = TACTIC_NAMES[side][weakestIdx]!;
+      const wName = TACTIC_NAMES[side][rivalIdx]!;
       deltas[tName] = '+10';
       deltas[wName] = -3;
       return {
@@ -493,19 +749,17 @@ export function applyDynamicEventOption(
     }
   }
   if (fx.playerAimNextMatch) {
-    // Boost top AIM player for this stage
+    // Scope single-match AIM boost strictly into nextMatchBuffs (not permanent seasonalBuffs!)
     const star = team.players.slice().sort((a, b) => b.AIM - a.AIM)[0]!;
-    team.seasonalBuffs ??= {};
-    const buff = team.seasonalBuffs[star.playerId] ?? {
-      playerId: star.playerId,
-      aimBonus: 0,
-      synBonus: 0,
-      senBonus: 0,
-      extraAgents: [],
-      trainedCount: 0,
+    team.nextMatchBuffs ??= {};
+    const prev = team.nextMatchBuffs[star.playerId] ?? {};
+    team.nextMatchBuffs[star.playerId] = {
+      ...prev,
+      aimBonus: Math.min(12, (prev.aimBonus ?? 0) + fx.playerAimNextMatch),
     };
-    buff.aimBonus = Math.min(12, buff.aimBonus + fx.playerAimNextMatch);
-    team.seasonalBuffs[star.playerId] = buff;
+  }
+  if (fx.revealOwnPreferenceToOpponent) {
+    team.preferenceRevealedToOpponent = true;
   }
 
   return {

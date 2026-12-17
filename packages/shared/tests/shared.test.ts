@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
+  ALL_AGENTS,
   auditCatalogAssets,
   createRng,
   DIAMOND_MOMENT_RULES,
+  getAgentRole,
   getTacticMatchup,
   loadGlobalCatalog,
   MAP_IDS,
   MAPS_META,
+  REPO_ROOT,
   resolveCardEffect,
   TACTIC_MATRIX,
 } from '../src/index.ts';
@@ -65,5 +70,20 @@ test('seeded rng is deterministic', () => {
   const b = createRng('val-2027-seed');
   for (let i = 0; i < 20; i++) {
     assert.equal(a.next(), b.next());
+  }
+});
+
+test('all 29 agents have accurate role classifications and matching agent_kits.json skills', () => {
+  assert.equal(getAgentRole('幻棱'), 'duelist');
+  assert.equal(getAgentRole('禁灭'), 'controller');
+  assert.equal(getAgentRole('迷核'), 'initiator');
+  assert.equal(getAgentRole('芮娜'), 'duelist');
+
+  const kits = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, '引擎/agent_kits.json'), 'utf8')
+  ) as Record<string, { role?: string; skills?: Array<{ key: string; name: string; archetype: string }> }>;
+  for (const agent of ALL_AGENTS) {
+    assert.ok(kits[agent], `Missing agent_kits.json entry for ${agent}`);
+    assert.ok(Array.isArray(kits[agent]!.skills) && kits[agent]!.skills!.length === 4, `${agent} must have 4 skills`);
   }
 });

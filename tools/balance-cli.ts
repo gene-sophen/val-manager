@@ -7,13 +7,24 @@ import {
   recommendAgents,
 } from '@val-manager/game-core';
 
-const mapsPerBatch = Number(process.argv[2] ?? 4);
-const DEFAULT_P: TacticalPriorities = { attack: [0, 1, 2, 3, 4], defense: [1, 0, 2, 3, 4] };
+const mapsPerBatch = Number(process.argv[2] ?? 8);
+// Zero-matchup tactic rotation: covers all 5 attack & 5 defense tactics with exact 0.0 net matchup bias
+const PRIORITIES_ROTATION: TacticalPriorities[] = [
+  { attack: [0, 1, 2, 3, 4], defense: [4, 3, 0, 2, 1] }, // (0,4)=0
+  { attack: [1, 2, 3, 4, 0], defense: [3, 0, 2, 1, 4] }, // (1,3)=0
+  { attack: [2, 3, 4, 0, 1], defense: [0, 2, 1, 4, 3] }, // (2,0)=0
+  { attack: [3, 4, 0, 1, 2], defense: [2, 1, 4, 3, 0] }, // (3,2)=0
+  { attack: [4, 0, 1, 2, 3], defense: [1, 4, 3, 0, 2] }, // (4,1)=0
+];
 
-console.log(`=== VAL MANAGER M1 Balance CLI (${mapsPerBatch} matches/map across 9 unified v6 maps) ===\n`);
+console.log(`=== VAL MANAGER Balance CLI (${mapsPerBatch} uniform mirror matches/map across 9 unified v6 maps) ===\n`);
 
-const home = buildAiTeamRoster('cli-seed', 'EDG', 'CN');
-const away = buildAiTeamRoster('cli-seed', 'BLG', 'CN');
+const mirrorTeam = buildAiTeamRoster('cli-mirror', 'BLG', 'CN');
+mirrorTeam.team = { 羁绊: 55, 状态: 50, 熟练: 55 };
+mirrorTeam.coach = { 战术: 55, 临场: 55, 声望: 50 };
+for (const m of MAP_IDS) mirrorTeam.mapKnowledge[m] = 55;
+mirrorTeam.tacticalProfile.attack = [55, 55, 55, 55, 55];
+mirrorTeam.tacticalProfile.defense = [55, 55, 55, 55, 55];
 
 let totalRounds = 0;
 let totalMs = 0;
@@ -21,28 +32,31 @@ let totalMs = 0;
 for (const mapId of MAP_IDS) {
   let atkWins = 0;
   let defWins = 0;
-  const homeComp = recommendAgents(home.players, mapId);
-  const awayComp = recommendAgents(away.players, mapId);
+  let homeWins = 0;
+  const comp = recommendAgents(mirrorTeam.players, mapId);
 
   const t0 = performance.now();
   for (let i = 0; i < mapsPerBatch; i++) {
     const startSide = i % 2 === 0 ? 'attack' : 'defense';
+    const P = PRIORITIES_ROTATION[i % PRIORITIES_ROTATION.length]!;
     const res = runSpatialMatch({
       seed: `bal-${mapId}-${i}`,
       mapId,
-      home,
-      away,
+      home: mirrorTeam,
+      away: mirrorTeam,
       homeInitialSide: startSide,
-      homeAgents: homeComp.agents,
-      awayAgents: awayComp.agents,
-      homePriorities: home.tacticPriorities ?? DEFAULT_P,
-      awayPriorities: away.tacticPriorities ?? DEFAULT_P,
-      homeAgentFitDelta: homeComp.agentFitDelta,
-      awayAgentFitDelta: awayComp.agentFitDelta,
+      homeAgents: comp.agents,
+      awayAgents: comp.agents,
+      homePriorities: P,
+      awayPriorities: P,
+      homeAgentFitDelta: comp.agentFitDelta,
+      awayAgentFitDelta: comp.agentFitDelta,
+      disableAwayAutoAdaptation: true,
     });
     for (const r of res.rounds) {
       if (r.winner === 'atk') atkWins++;
       else defWins++;
+      if (r.homeWon) homeWins++;
     }
     totalRounds += res.rounds.length;
   }
@@ -50,14 +64,17 @@ for (const mapId of MAP_IDS) {
   totalMs += ms;
   const mapRounds = atkWins + defWins;
   const atkPct = ((atkWins / mapRounds) * 100).toFixed(1);
+  const homePct = ((homeWins / mapRounds) * 100).toFixed(1);
   console.log(
-    `  ${mapId.padEnd(10)} rounds=${String(mapRounds).padStart(3)} | ATK=${atkPct.padStart(5)}% DEF=${(100 - Number(atkPct)).toFixed(1).padStart(5)}% | ${(ms / mapRounds).toFixed(2)} ms/round`
+    `  ${mapId.padEnd(10)} rounds=${String(mapRounds).padStart(3)} | ATK=${atkPct.padStart(5)}% DEF=${(100 - Number(atkPct)).toFixed(1).padStart(5)}% | Home=${homePct.padStart(5)}% | ${(ms / mapRounds).toFixed(2)} ms/round`
   );
 }
 
 console.log(`\nOverall speed: ${(totalMs / totalRounds).toFixed(2)} ms/round across ${totalRounds} rounds.`);
 
 // Five-pillar sensitivity check
+const home = buildAiTeamRoster('cli-seed', 'EDG', 'CN');
+const away = buildAiTeamRoster('cli-seed', 'BLG', 'CN');
 const baseEval = evaluateFivePillars(home, away, { mapId: 'ascent', homeSide: 'attack' });
 const coachedHome = {
   ...home,

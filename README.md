@@ -1,45 +1,97 @@
 # VAL MANAGER
 
-当前版本 **v0.26**：开包与五人组队同页完成，整场备战支持当前页修改，连续模式自动衔接真实比赛与赛程，转会可直接选择替换位置，年终提供实际执教标签与继承摘要。首页 HTML、脚本、样式与 Worker 统一按版本隔离缓存。成长幅度本轮未调整；iQOO Neo10 / OriginOS 6 真机滑动与性能仍待复验。
+全栈 TypeScript Monorepo 架构的《无畏契约》职业俱乐部执教模拟游戏：组建五人阵容、执行七图 BP 与特工搭配、实时指挥九图空间推演与战术暂停，完成跨年教练生涯与 2027 赛年征战。
 
-[手机试玩](https://gene-sophen.github.io/val-manager/) · [完整目录导航](docs/PROJECT_LAYOUT.md) · [当前玩法设计](设计文档/01_当前设计/征战模式重做定案与待确认事项.md)
+## 环境要求
 
-组建五人阵容，进行地图BP、特工选择与战术调整，完成2026电竞赛年。新征战使用九图空间引擎，观战默认2×；联机和自选组队是后续模式。
+- **Node.js >= 26.0.0**（使用内置 TypeScript 执行、`node:sqlite` 与 `node:worker_threads`，后端零外部运行时依赖）
+- **npm**（通过 `workspaces` 管理 `packages/*` 与 `apps/*`）
 
-| 目录 | 内容 |
+## 架构概览
+
+```text
+val-manager/
+├── packages/
+│   ├── shared/       # 共享类型、卡牌与地图元数据、确定性 RNG
+│   ├── engine/       # 九图空间推演引擎、预烘焙地图网格、经济/回合状态机
+│   └── game-core/    # 赛年赛程、开包建队、阶段备战、动态事件、地图 BP、成长与复盘
+├── apps/
+│   ├── server/       # Node 26 HTTP API 服务（node:sqlite WAL、Worker Pool、认证与幂等）
+│   └── web/          # React 19 + Vite 6 + TypeScript 单页前端（含战术 2D 回放画布）
+├── deploy/           # Docker、Nginx、systemd 服务、自动化备份脚本与 PostgreSQL 参考表结构
+├── tools/            # 地图预烘焙（prebake）与数值平衡 CLI（balance）
+├── 数据源/ & 引擎/   # 选手卡库与特工技能表
+└── 素材库/           # 运行时静态资源（选手半身像、钻卡素材、队伍logo、英雄头像、地图风格、地图官方）
+```
+
+## 快速开始
+
+```bash
+# 1. 安装依赖
+npm ci
+
+# 2. 构建前端 SPA（输出至 apps/web/dist）
+npm run build:web
+
+# 3. 启动全栈服务（同时提供 /api/*、/assets/* 与 React SPA）
+npm run start:server
+```
+
+默认监听 `http://127.0.0.1:3001`。开发前端时可在另一终端运行：
+
+```bash
+npm --workspace @val-manager/web run dev
+```
+
+## 常用脚本
+
+| 命令 | 说明 |
 |---|---|
-| `设计文档/UI原型/complete-prototype-01/` | 唯一正式前端与PWA入口 |
-| `设计文档/UI原型/共享资源/` | 正式前端实际使用的卡牌、样式、字体与兼容URL清单 |
-| `游戏/`、`引擎/` | 业务规则、比赛引擎与测试；游戏开发工具统一在 `游戏/tools/` |
-| `设计文档/` | 当前玩法、专题设计及选手卡资料 |
-| `数据源/`、`素材库/` | 制作数据、原始素材与优化资源 |
-| `docs/` | 工程导航、计划、用户反馈与验收证据 |
-| `归档/` | 旧UI、旧引擎演示、历史维护脚本及被替代的说明 |
-| `.artifacts/` | 本地发布副本、未发布诊断与整理日志，不提交Git |
-| `视频/` | 独立视频工作区；大体积制作依赖与成片留在本机 |
+| `npm run start:server` | 启动 Node 26 后端与静态资源服务 |
+| `npm run build:web` | 类型检查并构建 `apps/web/dist` |
+| `npm run typecheck` | 全仓库 TypeScript 类型检查（`packages/*`、`apps/server`、`apps/web`） |
+| `npm run test:m1` | 运行核心层测试（`shared` / `engine` / `game-core`） |
+| `npm run test:m2` | 运行服务端 E2E 与并发/安全测试（`apps/server`） |
+| `npm run test:all` | 运行全栈所有单元测试与 E2E 测试 |
+| `npm run prebake` | 重新预烘焙九图空间寻路与视线网格 |
+| `npm run balance` | 运行数值与阵容平衡回归评估 |
+| `npm run check:layout` | 校验遗留静态资源与目录结构完整性 |
 
-## 本地运行
+## 环境变量
 
-在项目根目录执行：
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `NODE_ENV` | `development` | 设为 `production` 时强制校验 `AUTH_SECRET` 且隐藏内部 500 错误细节 |
+| `PORT` | `3001` | HTTP 监听端口 |
+| `HOST` | `127.0.0.1` | HTTP 绑定地址（容器环境建议 `0.0.0.0`） |
+| `DB_PATH` | `data/val-manager.sqlite` | SQLite 数据库文件路径（WAL 模式） |
+| `AUTH_SECRET` | 开发占位值 | 令牌签名密钥；**生产环境必填且长度 >= 32 字符**，否则拒绝启动 |
+| `WORKER_COUNT` | `2` | 空间推演 Worker 线程池大小（正整数） |
+| `TRUST_PROXY` | `0` | 设为 `1` / `true` 时仅对可信回环/内网反代解析 `X-Forwarded-For` / `X-Real-IP` |
+| `CORS_ORIGIN` | `*` | `Access-Control-Allow-Origin` 响应头 |
 
-```powershell
-node 游戏/tools/build-spatial.cjs
-python -m http.server 8765 --bind 127.0.0.1
+## 部署与自托管
+
+### Docker Compose
+
+```bash
+export AUTH_SECRET="$(openssl rand -hex 32)"
+docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-打开 `http://127.0.0.1:8765/设计文档/UI原型/complete-prototype-01/`。正式入口保留原路径，避免目录整理改变已安装PWA的地址和存档来源。
+默认由 Nginx 在 `8080` 端口对外提供服务（可通过 `HTTP_PORT` 调整），内置只读运行时素材挂载、安全响应头与 API 限流，并将 SQLite 数据持久化到 `val_manager_data` 卷。
 
-## 构建与验证
+### Linux systemd + Nginx 一键部署
 
-```powershell
-node scripts/check-project-layout.cjs
-node 游戏/tools/build-pages.cjs
-$tests = @(rg --files 游戏/tests 引擎/tests -g '*.test.js')
-node --test @tests
+在 Ubuntu / Debian 服务器上执行（自动安装 Node 26、创建专用 `valmanager` 用户、配置 systemd 服务与每日 SQLite 定时备份、接入 Nginx 反代）：
+
+```bash
+sudo DOMAIN=your.domain.com bash /opt/val-manager/deploy/server-setup.sh
 ```
 
-默认发布输出为 `.artifacts/releases/current/`。构建拒绝覆盖已有目录；需要再次构建时指定新的输出路径，例如 `node 游戏/tools/build-pages.cjs .artifacts/releases/v011-check`。GitHub Actions自动构建并部署main，只发布正式运行资源与兼容资源URL。
+数据库在线备份脚本见 [deploy/backup-db.sh](deploy/backup-db.sh)，未来多实例扩展参考表结构见 [deploy/schema.postgres.sql](deploy/schema.postgres.sql)。
 
-存档在当前设备和站点的浏览器内，不随GitHub同步。换设备可在设置导出/导入备份。手机仍显示旧版时使用“设置→检查更新→保存并更新”。
+## 历史版本与设计文档
 
-本轮整体改版见[Aurora 界面验收](docs/validation/reports/2026-10-14-aurora-redesign.md)。上一轮改版见[移动端验收](docs/validation/reports/2026-10-14-mobile-flow.md)。目录整理与验证见[目录整理验收](docs/validation/reports/2026-10-14-project-organization.md)。之前的[玩家旅程验收](docs/validation/reports/2026-10-14-player-journeys.md)保留作为v0.7依据。
+- 旧版 v0.26 纯前端 PWA 原型与历史资料保留在 `设计文档/UI原型/complete-prototype-01/` 与 `归档/`（支持通过 `POST /api/career/import-legacy` 将 v0.26 备份无损导入云端生涯）。
+- 目录导航与历史设计文档见 [docs/PROJECT_LAYOUT.md](docs/PROJECT_LAYOUT.md)。

@@ -1,18 +1,52 @@
+import type { SyntheticEvent } from 'react';
 import type {
   AuthUser,
   CareerProfile,
   CatalogResponse,
   EconomyDirective,
+  EventOutcomeResult,
+  LegacyImportSummary,
   MapId,
   MatchView,
   PlayerCard,
+  PrepActionResult,
+  RosterValidation,
   RoundFrameSummary,
   SeasonView,
   Side,
+  StepRoundResponse,
   TacticalPriorities,
 } from './types';
 
 const TOKEN_KEY = 'val_manager_token_v1';
+const DEFAULT_TIMEOUT_MS = 20_000;
+
+export const PORTRAIT_FALLBACK_DATA_URI =
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><rect width="120" height="120" fill="#eef2f7"/><circle cx="60" cy="44" r="22" fill="#cbd5e1"/><path d="M24 108c4-22 18-34 36-34s32 12 36 34z" fill="#cbd5e1"/></svg>`
+  );
+
+export const CLUB_LOGO_FALLBACK_DATA_URI =
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><path d="M32 6l22 8v18c0 13-9 22-22 26C19 54 10 45 10 32V14l22-8z" fill="#eff6ff" stroke="#2563eb" stroke-width="4"/><circle cx="32" cy="30" r="8" fill="#2563eb"/></svg>`
+  );
+
+export const AGENT_FALLBACK_DATA_URI =
+  'data:image/svg+xml;utf8,' +
+  encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#f1f5f9"/><polygon points="32,12 52,32 32,52 12,32" fill="#94a3b8"/></svg>`
+  );
+
+export function applyImageFallback(fallbackUri: string) {
+  return (e: SyntheticEvent<HTMLImageElement>) => {
+    const img = e.currentTarget;
+    if (img.dataset.fallbackApplied === '1') return;
+    img.dataset.fallbackApplied = '1';
+    img.src = fallbackUri;
+  };
+}
 
 export function getStoredToken(): string | null {
   try {
@@ -37,12 +71,13 @@ export function assetUrl(subpath: string): string {
 }
 
 export function cardPortraitUrl(card: Pick<PlayerCard, 'tier' | 'portraitFile'>): string {
-  if (!card.portraitFile) return assetUrl('队伍logo/fallback.png');
+  if (!card.portraitFile) return PORTRAIT_FALLBACK_DATA_URI;
   const folder = card.tier === '钻' ? '钻卡素材' : '选手半身像';
   return assetUrl(`${folder}/${card.portraitFile}`);
 }
 
 export function clubLogoUrl(clubId: string, logoFile?: string): string {
+  if (!clubId && !logoFile) return CLUB_LOGO_FALLBACK_DATA_URI;
   return assetUrl(`队伍logo/${logoFile || `${clubId}.png`}`);
 }
 
@@ -57,6 +92,7 @@ const AGENT_AVATAR_OVERRIDES: Record<string, string> = {
 };
 
 export function agentAvatarUrl(agentName: string): string {
+  if (!agentName) return AGENT_FALLBACK_DATA_URI;
   const file = AGENT_AVATAR_OVERRIDES[agentName] ?? `${agentName}.png`;
   return assetUrl(`英雄头像/${file}`);
 }
@@ -64,21 +100,40 @@ export function agentAvatarUrl(agentName: string): string {
 async function request<T>(
   method: string,
   path: string,
-  options: { body?: unknown; idempotencyKey?: string } = {}
+  options: { body?: unknown; idempotencyKey?: string; timeoutMs?: number } = {}
 ): Promise<T> {
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    throw new Error('网络已断开，请检查连接后重试');
+  }
+
   const headers: Record<string, string> = {};
   const token = getStoredToken();
   if (token) headers.Authorization = `Bearer ${token}`;
   if (options.body !== undefined) headers['Content-Type'] = 'application/json';
   if (options.idempotencyKey) headers['Idempotency-Key'] = options.idempotencyKey;
 
-  const res = await fetch(path, {
-    method,
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-  const data = await res.json().catch(() => ({}));
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      method,
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('请求超时，请稍后重试');
+    }
+    throw new Error('网络连接失败，请检查服务是否可用');
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const data = (await res.json().catch(() => ({}))) as { error?: { message?: string } };
   if (!res.ok) {
     const msg = data?.error?.message || `请求失败 (${res.status})`;
     throw new Error(msg);
@@ -89,12 +144,11 @@ async function request<T>(
 export const api = {
   getCatalog: () => request<CatalogResponse>('GET', '/api/catalog'),
   createGuest: () => request<{ token: string; user: AuthUser }>('POST', '/api/auth/guest'),
-  register: (username: string, password: string) =>
-    request<{ token: string; user: AuthUser }>('POST', '/api/auth/register', { body: { username, password } }),
   login: (username: string, password: string) =>
     request<{ token: string; user: AuthUser }>('POST', '/api/auth/login', { body: { username, password } }),
   bindAccount: (username: string, password: string) =>
     request<{ token: string; user: AuthUser }>('POST', '/api/auth/bind', { body: { username, password } }),
+  logout: () => request<{ ok?: boolean }>('POST', '/api/auth/logout', { timeoutMs: 5000 }),
   getMe: () =>
     request<{
       user: AuthUser;
@@ -103,40 +157,50 @@ export const api = {
       activeSeason: { id: string; club_id: string; status: string } | null;
     }>('GET', '/api/auth/me'),
   importLegacyBackup: (backup: Record<string, unknown>) =>
-    request<{ career: CareerProfile; summary: any }>('POST', '/api/career/import-legacy', { body: backup }),
+    request<{ career: CareerProfile; summary: LegacyImportSummary }>('POST', '/api/career/import-legacy', {
+      body: backup,
+    }),
 
   startSeason: (clubId: string, seed?: string) =>
     request<SeasonView>('POST', '/api/seasons', {
       body: { clubId, seed },
-      idempotencyKey: `start-${clubId}-${Date.now()}`,
     }),
   getSeason: (seasonId: string) => request<SeasonView>('GET', `/api/seasons/${seasonId}`),
   saveDraft: (seasonId: string, packIndex: number, cardIds: string[]) =>
-    request<{ packIndex: number; cardIds: string[]; validation: any }>('PUT', `/api/seasons/${seasonId}/draft`, {
-      body: { packIndex, cardIds },
-    }),
+    request<{ packIndex: number; cardIds: string[]; validation: RosterValidation }>(
+      'PUT',
+      `/api/seasons/${seasonId}/draft`,
+      {
+        body: { packIndex, cardIds },
+      }
+    ),
   confirmRoster: (seasonId: string, packIndex: number, cardIds: string[], iglPlayerId?: string) =>
     request<SeasonView>('POST', `/api/seasons/${seasonId}/roster/confirm`, {
       body: { packIndex, cardIds, iglPlayerId },
       idempotencyKey: `confirm-roster-${seasonId}-${packIndex}`,
     }),
-  applyPrepAction: (seasonId: string, payload: Record<string, unknown>) =>
-    request<{ result: any; season: SeasonView }>('POST', `/api/seasons/${seasonId}/prep/action`, {
+  applyPrepAction: (
+    seasonId: string,
+    payload: Record<string, unknown>,
+    stageIndex = 0,
+    pointsSpent = 0
+  ) =>
+    request<{ result: PrepActionResult; season: SeasonView }>('POST', `/api/seasons/${seasonId}/prep/action`, {
       body: payload,
-      idempotencyKey: `prep-${seasonId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      idempotencyKey: `prep-${seasonId}-s${stageIndex}-p${pointsSpent}-${String(payload.actionId ?? 'action')}`,
     }),
-  resolveEvent: (seasonId: string, optionId: string) =>
-    request<{ outcome: any; season: SeasonView }>('POST', `/api/seasons/${seasonId}/prep/event`, {
+  resolveEvent: (seasonId: string, stageIndex: number, optionId: string) =>
+    request<{ outcome: EventOutcomeResult; season: SeasonView }>('POST', `/api/seasons/${seasonId}/prep/event`, {
       body: { optionId },
-      idempotencyKey: `event-${seasonId}-${optionId}`,
+      idempotencyKey: `event-${seasonId}-s${stageIndex}-${optionId}`,
     }),
-  confirmTransfer: (seasonId: string, cardIds: string[], iglPlayerId?: string) =>
+  confirmTransfer: (seasonId: string, cardIds: string[], iglPlayerId?: string, stageIndex = 0) =>
     request<{ retainedCount: number; season: SeasonView }>('POST', `/api/seasons/${seasonId}/transfer/confirm`, {
       body: { cardIds, iglPlayerId },
-      idempotencyKey: `transfer-${seasonId}-${Date.now()}`,
+      idempotencyKey: `transfer-${seasonId}-s${stageIndex}-${cardIds.join(',')}`,
     }),
   abandonSeason: (seasonId: string) =>
-    request<{ archived: any; career: CareerProfile }>('POST', `/api/seasons/${seasonId}/abandon`),
+    request<{ archived: Record<string, unknown>; career: CareerProfile }>('POST', `/api/seasons/${seasonId}/abandon`),
 
   createStageMatch: (seasonId: string, isGrandFinal = false) =>
     request<MatchView>('POST', `/api/seasons/${seasonId}/matches`, { body: { isGrandFinal } }),
@@ -150,25 +214,13 @@ export const api = {
       agents?: [string, string, string, string, string];
       priorities?: TacticalPriorities;
       iglPlayerId?: string;
+      resetRecommended?: boolean;
       startLive?: boolean;
     }
   ) => request<MatchView>('PUT', `/api/matches/${matchId}/prep`, { body: payload }),
-  stepRound: (matchId: string) =>
-    request<{
-      newRounds: RoundFrameSummary[];
-      mapReview: any;
-      mapSettlement: any;
-      seriesCompleted: boolean;
-      match: MatchView;
-    }>('POST', `/api/matches/${matchId}/round/step`),
+  stepRound: (matchId: string) => request<StepRoundResponse>('POST', `/api/matches/${matchId}/round/step`),
   simulateRestOfMap: (matchId: string) =>
-    request<{
-      newRounds: RoundFrameSummary[];
-      mapReview: any;
-      mapSettlement: any;
-      seriesCompleted: boolean;
-      match: MatchView;
-    }>('POST', `/api/matches/${matchId}/map/simulate`),
+    request<StepRoundResponse>('POST', `/api/matches/${matchId}/map/simulate`),
   callTimeout: (
     matchId: string,
     payload: { priorities?: TacticalPriorities; economyDirective?: EconomyDirective; iglPlayerId?: string }

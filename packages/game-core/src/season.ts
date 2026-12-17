@@ -1,16 +1,18 @@
 import {
   CN_CLUBS,
   createRng,
+  getAgentRole,
   loadGlobalCatalog,
   MAP_IDS,
+  type AgentRole,
   type AiArchetypeId,
   type AwayTeamRef,
   type MapId,
+  type PlayerCard,
   type Region,
   type TacticalProfile,
   type TeamRosterInput,
 } from '@val-manager/shared';
-import { quickSimulateMap } from './five-pillar.ts';
 
 export interface StageDefinition {
   index: number;
@@ -84,19 +86,8 @@ const ARCHETYPES: Record<AiArchetypeId, ArchetypeTemplate> = {
   },
 };
 
-const CLUB_ARCHETYPES: Record<string, AiArchetypeId> = {
-  EDG: 'aggressive-duel',
-  BLG: 'clutch-retake',
-  DRG: 'tactical-discipline',
-  XLG: 'balanced-pro',
-  TE: 'tactical-discipline',
-  FPX: 'aggressive-duel',
-  WOL: 'clutch-retake',
-  AG: 'rising-challenger',
-  NOVA: 'balanced-pro',
-  JDG: 'balanced-pro',
-  TEC: 'rising-challenger',
-  TYL: 'rising-challenger',
+// International club archetypes (all 12 CN clubs have explicit entries in CN_CLUB_STARTING_PROFILES)
+const INTERNATIONAL_CLUB_ARCHETYPES: Record<string, AiArchetypeId> = {
   FNC: 'tactical-discipline',
   PRX: 'aggressive-duel',
   G2: 'tactical-discipline',
@@ -249,12 +240,12 @@ export const CN_CLUB_STARTING_PROFILES: Record<string, ClubStartingProfile> = {
   TYL: {
     clubId: 'TYL',
     styleTag: '热血拼枪',
-    archetype: 'rising-challenger',
-    team: { 羁绊: 40, 状态: 61, 熟练: 44 },
-    coach: { 战术: 46, 临场: 54, 声望: 46 },
-    mapKnowledge: { ascent: 48, sunset: 52, split: 67, haven: 44, lotus: 55, breeze: 36, summit: 42, abyss: 66, fracture: 48 },
-    attackProfile: [64, 46, 42, 50, 67],
-    defenseProfile: [64, 48, 56, 60, 44],
+    archetype: 'aggressive-duel',
+    team: { 羁绊: 47, 状态: 61, 熟练: 53 },
+    coach: { 战术: 55, 临场: 59, 声望: 56 },
+    mapKnowledge: { ascent: 48, sunset: 52, split: 68, haven: 44, lotus: 56, breeze: 37, summit: 43, abyss: 67, fracture: 48 },
+    attackProfile: [66, 48, 44, 52, 68],
+    defenseProfile: [65, 50, 56, 61, 45],
     strongMaps: ['split', 'abyss'],
   },
 };
@@ -274,6 +265,46 @@ function priorityFromScores(scores: readonly number[]): [number, number, number,
   return ([0, 1, 2, 3, 4].sort((a, b) => scores[b]! - scores[a]! || a - b)) as [number, number, number, number, number];
 }
 
+function selectClubFive(teamCards: readonly PlayerCard[]): PlayerCard[] {
+  const tierRank = (t: PlayerCard['tier']) => (t === '钻' ? 4 : t === '金' ? 3 : t === '银' ? 2 : 1);
+  const scoreCard = (c: PlayerCard) =>
+    tierRank(c.tier) * 20 + 0.42 * c.AIM + 0.30 * c.SYN + 0.28 * c.SEN;
+  const sorted = teamCards.slice().sort((a, b) => scoreCard(b) - scoreCard(a) || b.rating - a.rating);
+  if (sorted.length <= 5) return sorted;
+
+  // Greedily pick strongest cards ensuring core role diversity before filling remaining slots
+  const coreRoles: readonly AgentRole[] = ['controller', 'initiator', 'duelist', 'sentinel'];
+  const picked: PlayerCard[] = [];
+  const usedIds = new Set<string>();
+  const covered = new Set<AgentRole>();
+
+  // Always lock the #1 rated franchise star first
+  const star = sorted[0]!;
+  picked.push(star);
+  usedIds.add(star.playerId);
+  if (star.agents[0]) covered.add(getAgentRole(star.agents[0]));
+
+  for (const role of coreRoles) {
+    if (picked.length >= 5 || covered.has(role)) continue;
+    const cand = sorted.find(
+      (c) => !usedIds.has(c.playerId) && c.agents.some((a) => getAgentRole(a) === role)
+    );
+    if (cand) {
+      picked.push(cand);
+      usedIds.add(cand.playerId);
+      covered.add(role);
+    }
+  }
+
+  for (const c of sorted) {
+    if (picked.length >= 5) break;
+    if (usedIds.has(c.playerId)) continue;
+    picked.push(c);
+    usedIds.add(c.playerId);
+  }
+  return picked;
+}
+
 export function buildAiTeamRoster(
   seed: string | number,
   clubId: string,
@@ -284,7 +315,7 @@ export function buildAiTeamRoster(
   const teamCards = catalog.normalCards.filter((c) => c.team.toUpperCase() === clubId.toUpperCase());
   const regionPool = catalog.normalCards.filter((c) => c.region === region);
 
-  const players = teamCards.slice(0, 5);
+  const players = selectClubFive(teamCards);
   const used = new Set(players.map((p) => p.playerId));
   for (const fallback of rng.shuffle(regionPool)) {
     if (players.length >= 5) break;
@@ -295,7 +326,9 @@ export function buildAiTeamRoster(
 
   const cnProfile = CN_CLUB_STARTING_PROFILES[clubId.toUpperCase()];
   const archetype: AiArchetypeId =
-    cnProfile?.archetype ?? CLUB_ARCHETYPES[clubId.toUpperCase()] ?? rng.pick(Object.keys(ARCHETYPES) as AiArchetypeId[]);
+    cnProfile?.archetype ??
+    INTERNATIONAL_CLUB_ARCHETYPES[clubId.toUpperCase()] ??
+    rng.pick(Object.keys(ARCHETYPES) as AiArchetypeId[]);
   const tpl = ARCHETYPES[archetype];
   const coachTactics = cnProfile ? Math.max(35, Math.min(86, cnProfile.coach.战术 + rng.int(-3, 5))) : rng.int(tpl.coachRange[0], tpl.coachRange[1]);
   const coachClutch = cnProfile ? Math.max(35, Math.min(86, cnProfile.coach.临场 + rng.int(-3, 5))) : rng.int(tpl.coachRange[0], tpl.coachRange[1]);
@@ -330,9 +363,9 @@ export function buildAiTeamRoster(
     region,
     players,
     team: {
-      羁绊: cnProfile ? cnProfile.team.羁绊 + rng.int(6, 14) : tpl.bondBase + rng.int(-6, 6),
+      羁绊: cnProfile ? cnProfile.team.羁绊 + rng.int(2, 7) : tpl.bondBase + rng.int(-5, 5),
       状态: cnProfile ? cnProfile.team.状态 : 50,
-      熟练: cnProfile ? cnProfile.team.熟练 + rng.int(2, 10) : tpl.masteryBase + rng.int(-6, 6),
+      熟练: cnProfile ? cnProfile.team.熟练 + rng.int(1, 6) : tpl.masteryBase + rng.int(-5, 5),
     },
     coach: {
       战术: coachTactics,
@@ -401,24 +434,6 @@ export function rotateMapPool(
   const added = rng.shuffle(bench).slice(0, actualSwap);
   const nextPool = [...currentPool.filter((m) => !removed.includes(m)), ...added];
   return { nextPool, added, removed };
-}
-
-export function quickSimulateSeries(
-  seed: string | number,
-  home: TeamRosterInput,
-  away: TeamRosterInput,
-  bestOf: 3 | 5,
-  maps: readonly MapId[]
-): { scoreHome: number; scoreAway: number; homeWon: boolean } {
-  const target = (bestOf + 1) / 2;
-  let scoreHome = 0;
-  let scoreAway = 0;
-  for (let i = 0; i < bestOf && scoreHome < target && scoreAway < target; i++) {
-    const res = quickSimulateMap(`${seed}:m${i}`, maps[i] ?? 'ascent', home, away);
-    if (res.homeWon) scoreHome++;
-    else scoreAway++;
-  }
-  return { scoreHome, scoreAway, homeWon: scoreHome > scoreAway };
 }
 
 export function buildCnLeagueRosterList(seed: string | number, excludeClubId?: string): TeamRosterInput[] {

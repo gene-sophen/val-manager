@@ -1,0 +1,37 @@
+# Build & version control metadata
+.git
+.github
+.artifacts
+.DS_Store
+._*
+
+# Dependencies & build outputs (rebuilt cleanly in Docker stages)
+node_modules
+**/node_modules
+apps/web/dist
+
+# Runtime data & secrets
+data
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+
+# Non-runtime docs, tools, legacy archives & media workspace
+docs
+设计文档
+归档
+游戏
+视频
+tools
+scripts
+
+# Keep only the 6 runtime media directories inside 素材库/
+素材库/*
+!素材库/选手半身像
+!素材库/钻卡素材
+!素材库/队伍logo
+!素材库/英雄头像
+!素材库/地图风格
+!素材库/地图官方

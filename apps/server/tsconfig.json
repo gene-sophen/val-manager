@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": []
+  },
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.d.ts",
+    "../../packages/shared/src/**/*.ts",
+    "../../packages/engine/src/**/*.ts",
+    "../../packages/game-core/src/**/*.ts"
+  ]
+}

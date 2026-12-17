@@ -1,26 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, assetUrl, clubLogoUrl } from '../api';
+import { api, applyImageFallback, CLUB_LOGO_FALLBACK_DATA_URI, clubLogoUrl } from '../api';
 import { sfx } from '../audio/sfx';
+import { BottomSheet } from '../components/BottomSheet';
 import { IconBack, IconFastForward, IconPause, IconPlay, IconTimeout } from '../components/Icons';
 import { SfxToggleButton } from '../components/SfxToggleButton';
 import { TacticalPriorityList } from '../components/TacticalPriorityList';
-import { EsportsRosterHud } from '../spectator/EsportsRosterHud';
+import { LiveSpectatorPane } from '../spectator/LiveSpectatorPane';
 import {
-  buildRoundCommentary,
-  extractRoundFlash,
-  type ReplaySnapshot,
-} from '../spectator/replay-engine';
-import { TacticalCanvasBoard } from '../spectator/TacticalCanvasBoard';
-import type {
-  CatalogResponse,
-  EconomyDirective,
-  MatchReviewSummary,
-  MatchView,
-  RoundFrameSummary,
-  SeasonView,
-  Side,
-  TacticalPriorities,
-  WatchMode,
+  TACTIC_NAMES,
+  type CatalogResponse,
+  type EconomyDirective,
+  type MapSettlementSummary,
+  type MatchReviewSummary,
+  type MatchView,
+  type PlayerBoxScore,
+  type RoundFrameSummary,
+  type SeasonView,
+  type Side,
+  type StepRoundResponse,
+  type TacticalPriorities,
+  type WatchMode,
 } from '../types';
 
 interface MatchBroadcastProps {
@@ -28,19 +27,32 @@ interface MatchBroadcastProps {
   season: SeasonView;
   match: MatchView;
   busy: boolean;
-  onStepRound: () => Promise<{ newRounds: RoundFrameSummary[]; mapReview: MatchReviewSummary | null; mapSettlement: any }>;
-  onSimulateMap: () => Promise<{ newRounds: RoundFrameSummary[]; mapReview: MatchReviewSummary | null; mapSettlement: any }>;
+  onStepRound: () => Promise<StepRoundResponse>;
+  onSimulateMap: () => Promise<StepRoundResponse>;
   onCallTimeout: (payload: { priorities: TacticalPriorities; economyDirective: EconomyDirective }) => Promise<void>;
   onApplyHalftime: (payload: { priorities: TacticalPriorities; economyDirective: EconomyDirective }) => Promise<void>;
   onBackHub: () => void;
+  onNotify: (msg: string) => void;
 }
 
-const ECO_LABELS: Record<string, string> = {
-  pistol: '手枪局',
-  full: '长枪局',
-  force: '强起局',
-  eco: 'Eco',
-};
+interface PendingReviewBundle {
+  review: MatchReviewSummary;
+  settlement: MapSettlementSummary | null;
+  mapIndex: number;
+}
+
+function computeUpcomingSide(initialSide: Side, nextRound: number): Side {
+  const opposite: Side = initialSide === 'attack' ? 'defense' : 'attack';
+  if (nextRound <= 12) return initialSide;
+  if (nextRound <= 24) return opposite;
+  // OT R25+: alternates every round
+  return (nextRound - 25) % 2 === 0 ? initialSide : opposite;
+}
+
+function formatPct(won: number, total: number): string {
+  if (total <= 0) return '—';
+  return `${Math.round((won / total) * 100)}% (${won}/${total})`;
+}
 
 export function MatchBroadcast({
   catalog,
@@ -52,59 +64,94 @@ export function MatchBroadcast({
   onCallTimeout,
   onApplyHalftime,
   onBackHub,
+  onNotify,
 }: MatchBroadcastProps) {
   const [watchMode, setWatchMode] = useState<WatchMode>('highlights');
   const [autoPlay, setAutoPlay] = useState(false);
-  const [lowerTab, setLowerTab] = useState<'history' | 'roster' | 'events'>('history');
   const [showPauseDrawer, setShowPauseDrawer] = useState<'timeout' | 'halftime' | null>(null);
   const [halftimeHandledMap, setHalftimeHandledMap] = useState<number>(-1);
   const [resumeAutoAfterPause, setResumeAutoAfterPause] = useState<boolean>(false);
   const [drawerSide, setDrawerSide] = useState<Side>('attack');
   const [draftEco, setDraftEco] = useState<EconomyDirective>('normal');
   const [latestReview, setLatestReview] = useState<MatchReviewSummary | null>(null);
-  const [latestSettlement, setLatestSettlement] = useState<any>(null);
+  const [latestSettlement, setLatestSettlement] = useState<MapSettlementSummary | null>(null);
+  const [pendingReview, setPendingReview] = useState<PendingReviewBundle | null>(null);
 
   const [activeFrame, setActiveFrame] = useState<RoundFrameSummary | null>(null);
   const [canvasVisible, setCanvasVisible] = useState<boolean>(false);
   const [canvasAutoPlay, setCanvasAutoPlay] = useState<boolean>(false);
   const [canvasDone, setCanvasDone] = useState<boolean>(true);
-  const [liveSnap, setLiveSnap] = useState<ReplaySnapshot | null>(null);
   const steppingRef = useRef<boolean>(false);
 
   const live = match.liveMapState;
-  const mapPrep = match.mapPreps[match.currentMapIndex];
-  const mapMeta = mapPrep ? catalog.maps[mapPrep.mapId] : null;
-  const currentRounds = match.roundsByMap[match.currentMapIndex] ?? [];
+  const activeMapIndex = pendingReview ? pendingReview.mapIndex : match.currentMapIndex;
+  const mapPrep = match.mapPreps[activeMapIndex] ?? match.mapPreps[match.currentMapIndex];
+  const mapMeta = activeFrame ? catalog.maps[activeFrame.mapId] : mapPrep ? catalog.maps[mapPrep.mapId] : null;
+  const currentRounds = match.roundsByMap[String(activeMapIndex)] ?? [];
   const lastRound = currentRounds[currentRounds.length - 1] ?? null;
 
-  // Compute home consecutive loss streak to offer smart timeout pulse!
+  // Core spoiler-free guard: true whenever the latest round is actively playing on 2D canvas
+  const isLiveAnimating =
+    canvasVisible && !canvasDone && (activeFrame?.round === lastRound?.round || pendingReview !== null);
+
+  // Visible rounds mask the currently animating round until canvas playback completes
+  const visibleRounds = useMemo(() => {
+    if (!isLiveAnimating || !activeFrame) return currentRounds;
+    return currentRounds.filter((r) => r.round !== activeFrame.round);
+  }, [currentRounds, isLiveAnimating, activeFrame]);
+
+  // Compute home consecutive loss streak from visible (settled) rounds only
   const homeLossStreak = useMemo(() => {
     let streak = 0;
-    for (let i = currentRounds.length - 1; i >= 0; i--) {
-      if (!currentRounds[i]!.homeWon) streak++;
+    for (let i = visibleRounds.length - 1; i >= 0; i--) {
+      if (!visibleRounds[i]!.homeWon) streak++;
       else break;
     }
     return streak;
-  }, [currentRounds]);
+  }, [visibleRounds]);
 
   const [draftPriorities, setDraftPriorities] = useState<TacticalPriorities>(
     mapPrep?.homePriorities ?? { attack: [0, 1, 2, 3, 4], defense: [0, 1, 2, 3, 4] }
   );
 
-  const isHalftime = live.completedRounds === 12 && halftimeHandledMap !== match.currentMapIndex;
+  // Defer halftime & streak banners until animation completes (Spoiler #5)
+  const isHalftime = !isLiveAnimating && !pendingReview && live.completedRounds === 12 && halftimeHandledMap !== match.currentMapIndex;
   const inOt = live.completedRounds >= 24;
   const timeoutsRemaining = inOt ? (live.homeOtTimeoutUsed ? 0 : 1) : live.homeTimeoutsLeft;
-  const canTimeout = match.status === 'live' && timeoutsRemaining > 0;
-  const suggestTimeout = canTimeout && homeLossStreak >= 3 && live.timeoutBurstRoundsLeft === 0;
+  const canTimeout = match.status === 'live' && !pendingReview && timeoutsRemaining > 0;
+  const suggestTimeout = !isLiveAnimating && canTimeout && homeLossStreak >= 3 && live.timeoutBurstRoundsLeft === 0;
 
   useEffect(() => {
-    if (mapPrep) {
-      setDraftPriorities(mapPrep.homePriorities);
+    const prep = match.mapPreps[match.currentMapIndex];
+    if (prep) {
+      setDraftPriorities(prep.homePriorities);
     }
-  }, [match.currentMapIndex]);
+  }, [match.currentMapIndex, match.mapPreps]);
+
+  const flushPendingReview = useCallback(() => {
+    setPendingReview((pending) => {
+      if (!pending) return null;
+      setLatestReview(pending.review);
+      setLatestSettlement(pending.settlement);
+      return null;
+    });
+    setCanvasDone(true);
+    setAutoPlay(false);
+  }, []);
+
+  const handlePlaybackComplete = useCallback(() => {
+    setCanvasDone(true);
+    setPendingReview((pending) => {
+      if (!pending) return null;
+      setLatestReview(pending.review);
+      setLatestSettlement(pending.settlement);
+      setAutoPlay(false);
+      return null;
+    });
+  }, []);
 
   const applyNewRound = useCallback(
-    (frame: RoundFrameSummary) => {
+    (frame: RoundFrameSummary): boolean => {
       setActiveFrame(frame);
       const shouldShowCanvas =
         watchMode === 'full' || (watchMode === 'highlights' && Boolean(frame.keyRoundTag));
@@ -114,6 +161,7 @@ export function MatchBroadcast({
       if (!shouldShowCanvas) {
         sfx.playRoundEnd(frame.homeWon);
       }
+      return shouldShowCanvas;
     },
     [watchMode]
   );
@@ -121,23 +169,36 @@ export function MatchBroadcast({
   const runSingleStep = useCallback(async () => {
     if (steppingRef.current) return;
     steppingRef.current = true;
+    const prevMapIndex = match.currentMapIndex;
     try {
       const res = await onStepRound();
-      if (res.newRounds[0]) applyNewRound(res.newRounds[0]);
+      const newRound = res.newRounds[0];
+      const animates = newRound ? applyNewRound(newRound) : false;
       if (res.mapReview) {
-        setLatestReview(res.mapReview);
-        setLatestSettlement(res.mapSettlement);
         setAutoPlay(false);
+        if (animates) {
+          // Buffer review card until final-round 2D animation finishes (Spoiler #6)
+          setPendingReview({
+            review: res.mapReview,
+            settlement: res.mapSettlement,
+            mapIndex: prevMapIndex,
+          });
+        } else {
+          setLatestReview(res.mapReview);
+          setLatestSettlement(res.mapSettlement);
+        }
       }
     } finally {
       steppingRef.current = false;
     }
-  }, [onStepRound, applyNewRound]);
+  }, [match.currentMapIndex, onStepRound, applyNewRound]);
 
-  // Smooth Replay-Aware Auto-Advance (NEVER yanks 2D replay mid-round, NEVER twitches!)
+  // Smooth Replay-Aware Auto-Advance
   useEffect(() => {
-    if (!autoPlay || busy || match.status !== 'live' || showPauseDrawer || latestReview || isHalftime) return;
-    if (canvasVisible && !canvasDone) return; // Wait cleanly until 2D replay completes!
+    if (!autoPlay || busy || match.status !== 'live' || showPauseDrawer || latestReview || pendingReview || isHalftime) {
+      return;
+    }
+    if (canvasVisible && !canvasDone) return;
 
     const delayMs = canvasVisible ? 650 : 1250;
     const timer = window.setTimeout(() => {
@@ -150,6 +211,7 @@ export function MatchBroadcast({
     match.status,
     showPauseDrawer,
     latestReview,
+    pendingReview,
     isHalftime,
     canvasVisible,
     canvasDone,
@@ -160,12 +222,15 @@ export function MatchBroadcast({
   const handleOpenPause = (kind: 'timeout' | 'halftime') => {
     setResumeAutoAfterPause(autoPlay);
     setAutoPlay(false);
-    setDrawerSide(displayedFrame?.homeSide ?? (live.completedRounds >= 12 ? 'defense' : 'attack'));
+    const initialSide: Side = mapPrep?.homeInitialSide ?? 'attack';
+    const nextRound = live.completedRounds + 1;
+    setDrawerSide(computeUpcomingSide(initialSide, nextRound));
     setShowPauseDrawer(kind);
   };
 
   const handleSimulateRest = async () => {
     setAutoPlay(false);
+    setPendingReview(null);
     const res = await onSimulateMap();
     if (res.newRounds.length) {
       setActiveFrame(res.newRounds[res.newRounds.length - 1]!);
@@ -178,14 +243,21 @@ export function MatchBroadcast({
     }
   };
 
-  const handleOpenRoundReplay = async (mapIdx: number, roundNum: number) => {
-    setAutoPlay(false);
-    const fullFrame = await api.getRoundFrame(match.id, mapIdx, roundNum);
-    setActiveFrame(fullFrame);
-    setCanvasVisible(true);
-    setCanvasAutoPlay(true);
-    setCanvasDone(false);
-  };
+  const handleOpenRoundReplay = useCallback(
+    async (roundNum: number) => {
+      setAutoPlay(false);
+      try {
+        const fullFrame = await api.getRoundFrame(match.id, activeMapIndex, roundNum);
+        setActiveFrame(fullFrame);
+        setCanvasVisible(true);
+        setCanvasAutoPlay(true);
+        setCanvasDone(false);
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : '加载该回合 2D 回放失败，请重试');
+      }
+    },
+    [match.id, activeMapIndex, onNotify]
+  );
 
   const handleConfirmDrawer = async () => {
     const mode = showPauseDrawer;
@@ -199,134 +271,314 @@ export function MatchBroadcast({
     }
     setShowPauseDrawer(null);
     setDraftEco('normal');
-    // Seamless linkage: execute first post-timeout round immediately, and resume autoPlay if opted in!
     await runSingleStep();
     if (resumeAutoAfterPause) {
       setAutoPlay(true);
     }
   };
 
-  const reviewToShow = latestReview ?? (match.status === 'completed' ? match.reviews[match.reviews.length - 1] ?? null : null);
+  const reviewToShow = pendingReview
+    ? null
+    : latestReview ?? (match.status === 'completed' ? match.reviews[match.reviews.length - 1] ?? null : null);
   const displayedFrame = activeFrame ?? lastRound;
-  const roundFlash = useMemo(() => (displayedFrame ? extractRoundFlash(displayedFrame) : null), [displayedFrame]);
-  const commentaryList = useMemo(
-    () => (activeFrame?.events ? buildRoundCommentary(activeFrame) : []),
-    [activeFrame]
+
+  // Spoiler #1: Top scoreboard shows pre-round score while live round is animating
+  const headerScoreHome = reviewToShow
+    ? reviewToShow.scoreHome
+    : isLiveAnimating && activeFrame
+      ? Math.max(0, activeFrame.scoreHome - (activeFrame.homeWon ? 1 : 0))
+      : live.scoreHome;
+
+  const headerScoreAway = reviewToShow
+    ? reviewToShow.scoreAway
+    : isLiveAnimating && activeFrame
+      ? Math.max(0, activeFrame.scoreAway - (activeFrame.homeWon ? 0 : 1))
+      : live.scoreAway;
+
+  const headerMapHome = pendingReview
+    ? Math.max(0, match.scoreHomeMaps - (pendingReview.review.won ? 1 : 0))
+    : match.scoreHomeMaps;
+  const headerMapAway = pendingReview
+    ? Math.max(0, match.scoreAwayMaps - (pendingReview.review.won ? 0 : 1))
+    : match.scoreAwayMaps;
+
+  const handleChangeWatchMode = useCallback(
+    (m: WatchMode) => {
+      setWatchMode(m);
+      if (m === 'full' && activeFrame?.events) {
+        setCanvasVisible(true);
+        setCanvasAutoPlay(true);
+        setCanvasDone(false);
+      } else if (m === 'summary') {
+        setCanvasVisible(false);
+        setCanvasDone(true);
+        if (pendingReview) flushPendingReview();
+      }
+    },
+    [activeFrame, pendingReview, flushPendingReview]
   );
 
-  const renderRoundHistory = () => (
-    <section className="card stack" style={{ gap: 8 }}>
-      <div className="row-between">
-        <strong style={{ fontSize: 13 }}>回合战报（点任意分看 2D）</strong>
-        <span className="badge num">已打 {currentRounds.length} 分</span>
-      </div>
-      <div className="stack" style={{ gap: 5, maxHeight: 280, overflowY: 'auto' }}>
-        {currentRounds
-          .slice()
-          .reverse()
-          .map((r) => (
-            <button
-              key={r.round}
-              type="button"
+  // Memoized round history card (spoiler-free: hides the currently animating round)
+  const roundHistoryNode = useMemo(
+    () => (
+      <section className="card stack" style={{ gap: 8 }}>
+        <div className="row-between">
+          <strong style={{ fontSize: 13 }}>回合战报（点任意分看 2D）</strong>
+          <span className="badge num">已打 {visibleRounds.length} 分</span>
+        </div>
+        <div className="stack" style={{ gap: 5, maxHeight: 280, overflowY: 'auto' }}>
+          {isLiveAnimating && activeFrame && (
+            <div
               className="row-between card-subtle"
               style={{
                 width: '100%',
-                textAlign: 'left',
-                borderLeft: `4px solid ${r.homeWon ? 'var(--blue)' : 'var(--red)'}`,
+                borderLeft: '4px solid var(--blue)',
                 padding: '7px 10px',
               }}
-              onClick={() => void handleOpenRoundReplay(match.currentMapIndex, r.round)}
             >
               <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ fontSize: 12, fontWeight: 800, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                  R{r.round} · {r.homeTacticName} vs {r.awayTacticName}
-                  {r.keyRoundTag && <span className="badge badge-amber" style={{ marginLeft: 5, fontSize: 11 }}>{r.keyRoundTag}</span>}
+                <div style={{ fontSize: 12, fontWeight: 800 }}>
+                  R{activeFrame.round} · {activeFrame.homeTacticName} vs {activeFrame.awayTacticName}
                 </div>
-                <div style={{ fontSize: 11, color: 'var(--ink-muted)' }}>{r.summary}</div>
+                <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>2D 实况播报进行中…</div>
               </div>
-              <span className="badge num" style={{ flexShrink: 0 }}>
-                {r.scoreHome}:{r.scoreAway}
-              </span>
-            </button>
-          ))}
-        {currentRounds.length === 0 && (
-          <div style={{ fontSize: 12, color: 'var(--ink-muted)', textAlign: 'center', padding: '10px 0' }}>
-            点击底部“下一分”开球
-          </div>
+              <span className="badge badge-blue">进行中</span>
+            </div>
+          )}
+          {visibleRounds
+            .slice()
+            .reverse()
+            .map((r) => (
+              <button
+                key={r.round}
+                type="button"
+                className="row-between card-subtle"
+                style={{
+                  width: '100%',
+                  textAlign: 'left',
+                  borderLeft: `4px solid ${r.homeWon ? 'var(--blue)' : 'var(--red)'}`,
+                  padding: '8px 10px',
+                }}
+                onClick={() => void handleOpenRoundReplay(r.round)}
+              >
+                <div style={{ minWidth: 0, flex: 1 }}>
+                  <div style={{ fontSize: 12, fontWeight: 800, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    R{r.round} · {r.homeTacticName} vs {r.awayTacticName}
+                    {r.keyRoundTag && <span className="badge badge-amber" style={{ marginLeft: 5 }}>{r.keyRoundTag}</span>}
+                  </div>
+                  <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>{r.summary}</div>
+                </div>
+                <span className="badge num" style={{ flexShrink: 0 }}>
+                  {r.scoreHome}:{r.scoreAway}
+                </span>
+              </button>
+            ))}
+          {visibleRounds.length === 0 && !isLiveAnimating && (
+            <div className="card-subtle stack" style={{ gap: 8, padding: '10px 12px' }}>
+              <div className="row-between">
+                <strong style={{ fontSize: 13 }}>本图赛前战术部署</strong>
+                <span className={`vct-side-tag ${mapPrep?.homeInitialSide === 'defense' ? 'def' : 'atk'}`}>
+                  {mapPrep?.homeInitialSide === 'defense' ? '先防守' : '先进攻'}
+                </span>
+              </div>
+              {mapPrep && (
+                <div className="row" style={{ gap: 6 }}>
+                  <span className="badge badge-blue">
+                    主攻：{TACTIC_NAMES.attack[mapPrep.homePriorities.attack[0] ?? 0] ?? '爆弹强攻'}
+                  </span>
+                  <span className="badge badge-green">
+                    主防：{TACTIC_NAMES.defense[mapPrep.homePriorities.defense[0] ?? 0] ?? '前压争夺'}
+                  </span>
+                </div>
+              )}
+              <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                点击底部“下一分”开打本图，2D 沙盘支持双指缩放、双击放大与点选选手聚焦。
+              </div>
+            </div>
+          )}
+        </div>
+      </section>
+    ),
+    [visibleRounds, isLiveAnimating, activeFrame, handleOpenRoundReplay, mapPrep]
+  );
+
+  const alertNode =
+    !isLiveAnimating && (live.timeoutBurstRoundsLeft > 0 || isHalftime || suggestTimeout) ? (
+      <div className="row-between" style={{ gap: 6 }}>
+        {live.timeoutBurstRoundsLeft > 0 && (
+          <span className="badge badge-green">暂停爆发生效中 · 剩 {live.timeoutBurstRoundsLeft} 分</span>
+        )}
+        {suggestTimeout && (
+          <button
+            type="button"
+            className="badge badge-amber"
+            style={{ cursor: 'pointer' }}
+            onClick={() => handleOpenPause('timeout')}
+          >
+            已连丢 {homeLossStreak} 分 · 点此叫暂停止血
+          </button>
+        )}
+        {isHalftime && (
+          <button type="button" className="btn btn-amber btn-sm" onClick={() => handleOpenPause('halftime')}>
+            中场免费调整
+          </button>
         )}
       </div>
-    </section>
-  );
+    ) : null;
 
-  const renderCommentary = () => (
-    <section className="card stack" style={{ gap: 8 }}>
-      <div className="row-between">
-        <strong style={{ fontSize: 13 }}>{activeFrame ? `第 ${activeFrame.round} 分全事件` : '全事件解说'}</strong>
-        {activeFrame && <span className="badge badge-blue num">{activeFrame.ticks.toFixed(1)}s</span>}
+  const renderBoxScoreTable = (stats: PlayerBoxScore[], mvpId?: string | null) => {
+    const homeRows = stats.filter((s) => s.side === 'home').sort((a, b) => b.acs - a.acs);
+    const awayRows = stats.filter((s) => s.side === 'away').sort((a, b) => b.acs - a.acs);
+    const groups = [
+      { label: season.clubId, side: 'home' as const, rows: homeRows },
+      { label: match.awayRoster.name, side: 'away' as const, rows: awayRows },
+    ];
+
+    return (
+      <div className="stack" style={{ gap: 8 }}>
+        <strong style={{ fontSize: 13 }}>全员数据统计（Box Score）</strong>
+        {groups.map((grp) => (
+          <div key={grp.side} className="box-score-wrap">
+            <table className="box-score-table num">
+              <thead>
+                <tr>
+                  <th style={{ textAlign: 'left', color: grp.side === 'home' ? 'var(--blue)' : 'var(--red)' }}>
+                    {grp.label}
+                  </th>
+                  <th>K/D/A</th>
+                  <th>首杀/死</th>
+                  <th>HS%</th>
+                  <th>ADR</th>
+                  <th>ACS</th>
+                </tr>
+              </thead>
+              <tbody>
+                {grp.rows.map((p) => {
+                  const isMvp = mvpId && p.playerId === mvpId;
+                  return (
+                    <tr key={`${grp.side}-${p.playerId}`} className={isMvp ? 'mvp-row' : ''}>
+                      <td style={{ textAlign: 'left' }}>
+                        <div className="row" style={{ gap: 5, flexWrap: 'nowrap' }}>
+                          <strong>{p.name}</strong>
+                          <span style={{ color: 'var(--ink-muted)', fontSize: 12 }}>{p.agent}</span>
+                          {isMvp && <span className="mvp-pill">MVP</span>}
+                          {p.clutchesWon > 0 && (
+                            <span className="badge badge-cyan" style={{ padding: '0 5px' }}>
+                              残局×{p.clutchesWon}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td>
+                        <strong>{p.kills}</strong>/{p.deaths}/{p.assists}
+                      </td>
+                      <td>
+                        {p.firstKills}/{p.firstDeaths}
+                      </td>
+                      <td>{Math.round(p.hsPct)}%</td>
+                      <td>{Math.round(p.adr)}</td>
+                      <td>
+                        <strong>{Math.round(p.acs)}</strong>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ))}
       </div>
-      {commentaryList.length > 0 ? (
-        <div className="stack" style={{ gap: 4, maxHeight: 230, overflowY: 'auto' }}>
-          {commentaryList.map((line, i) => (
-            <div
-              key={i}
-              className="row-between"
-              style={{
-                fontSize: 12,
-                padding: '5px 8px',
-                background: 'var(--bg-subtle)',
-                borderRadius: 8,
-                borderLeft: line.highlight ? `3px solid var(--${line.highlight})` : '3px solid var(--border)',
-              }}
-            >
-              <span className="num" style={{ color: 'var(--ink-muted)', fontWeight: 700 }}>{line.t.toFixed(1)}s</span>
-              <span style={{ flex: 1, marginLeft: 8, fontWeight: 700 }}>{line.text}</span>
-            </div>
-          ))}
-        </div>
-      ) : (
-        <div style={{ fontSize: 12, color: 'var(--ink-muted)', textAlign: 'center', padding: '10px 0' }}>
-          点开任意回合 2D 回放查看完整事件流
-        </div>
-      )}
-    </section>
-  );
+    );
+  };
+
+  const winsNeeded = Math.ceil(match.bestOf / 2);
+  const currentHomeSide = displayedFrame
+    ? displayedFrame.homeSide
+    : computeUpcomingSide(mapPrep?.homeInitialSide ?? 'attack', live.completedRounds + 1);
+  const roundLabel = reviewToShow
+    ? '本图完赛'
+    : isLiveAnimating && activeFrame
+      ? `第 ${activeFrame.round} 分直播`
+      : live.completedRounds === 0
+        ? `图 ${match.currentMapIndex + 1} 待开局`
+        : live.completedRounds === 12
+          ? '中场换边'
+          : live.completedRounds >= 24
+            ? `加时 R${live.completedRounds}`
+            : `第 ${live.completedRounds} 分`;
 
   return (
-    <div style={{ minHeight: '100dvh', background: 'var(--bg-page)' }}>
-      {/* Ultra-Clean Top Scoreboard (48px) */}
-      <header className="match-scoreboard" style={{ padding: '6px 10px' }}>
-        <button type="button" className="btn btn-sm" style={{ minHeight: 32, padding: '0 8px' }} onClick={onBackHub}>
+    <div className="match-page-shell" style={{ minHeight: '100dvh' }}>
+      {/* VCT Daylight Broadcast Scoreboard */}
+      <header className="vct-scoreboard">
+        <button
+          type="button"
+          className="btn btn-sm"
+          style={{ minHeight: 36, padding: '0 10px' }}
+          aria-label="返回赛季指挥台"
+          onClick={onBackHub}
+        >
           <IconBack size={15} />
         </button>
 
-        <div className="score-center num" style={{ gap: 8 }}>
-          <div className="row" style={{ gap: 5, flexWrap: 'nowrap' }}>
-            <img src={clubLogoUrl(season.clubId)} alt={season.clubId} style={{ width: 22, height: 22 }} />
-            <strong style={{ fontSize: 14 }}>{season.clubId}</strong>
+        <div className="vct-score-core">
+          <div className="vct-team-wing home">
+            <span className={`vct-side-tag ${currentHomeSide === 'attack' ? 'atk' : 'def'}`}>
+              {currentHomeSide === 'attack' ? '攻' : '防'}
+            </span>
+            <div className="vct-team-meta">
+              <strong className="vct-team-code">{season.clubId}</strong>
+              <span className="vct-series-pips" aria-label={`我方系列赛胜图 ${headerMapHome} / ${winsNeeded}`}>
+                {Array.from({ length: winsNeeded }, (_, i) => (
+                  <span key={i} className={`vct-series-pip ${i < headerMapHome ? 'won-home' : ''}`} />
+                ))}
+              </span>
+            </div>
+            <img
+              src={clubLogoUrl(season.clubId)}
+              alt={season.clubId}
+              className="scoreboard-logo"
+              onError={applyImageFallback(CLUB_LOGO_FALLBACK_DATA_URI)}
+            />
           </div>
-          <div className="score-big" style={{ fontSize: 24 }}>
-            <span style={{ color: 'var(--blue)' }}>{reviewToShow ? reviewToShow.scoreHome : live.scoreHome}</span>
-            <span style={{ margin: '0 4px', color: 'var(--ink-muted)', fontSize: 16 }}>:</span>
-            <span style={{ color: 'var(--red)' }}>{reviewToShow ? reviewToShow.scoreAway : live.scoreAway}</span>
+
+          <div className="vct-score-center">
+            <div className="vct-score-digits">
+              <span style={{ color: 'var(--blue)' }}>{headerScoreHome}</span>
+              <span style={{ color: 'var(--border-lip)', fontSize: 18 }}>:</span>
+              <span style={{ color: 'var(--red)' }}>{headerScoreAway}</span>
+            </div>
+            <span className="vct-round-tag">{roundLabel}</span>
           </div>
-          <div className="row" style={{ gap: 5, flexWrap: 'nowrap' }}>
-            <strong style={{ fontSize: 14 }}>{match.awayRoster.name}</strong>
-            <img src={clubLogoUrl(match.awayRoster.id)} alt={match.awayRoster.name} style={{ width: 22, height: 22 }} />
+
+          <div className="vct-team-wing away">
+            <img
+              src={clubLogoUrl(match.awayRoster.id)}
+              alt={match.awayRoster.name}
+              className="scoreboard-logo"
+              onError={applyImageFallback(CLUB_LOGO_FALLBACK_DATA_URI)}
+            />
+            <div className="vct-team-meta">
+              <strong className="vct-team-code">{match.awayRoster.name}</strong>
+              <span className="vct-series-pips" aria-label={`对手系列赛胜图 ${headerMapAway} / ${winsNeeded}`}>
+                {Array.from({ length: winsNeeded }, (_, i) => (
+                  <span key={i} className={`vct-series-pip ${i < headerMapAway ? 'won-away' : ''}`} />
+                ))}
+              </span>
+            </div>
+            <span className={`vct-side-tag ${currentHomeSide === 'attack' ? 'def' : 'atk'}`}>
+              {currentHomeSide === 'attack' ? '防' : '攻'}
+            </span>
           </div>
         </div>
 
-        <div className="row" style={{ gap: 5, flexWrap: 'nowrap' }}>
-          <SfxToggleButton compact />
-          <span className="badge badge-blue num" style={{ fontSize: 12 }}>
-            {match.scoreHomeMaps}:{match.scoreAwayMaps}
-          </span>
-        </div>
+        <SfxToggleButton compact />
       </header>
 
       <div className="page-wrap immersive">
         {reviewToShow ? (
           /* ==================== IN-PLACE COACH REVIEW CARD ==================== */
-          <section className="card stack" style={{ maxWidth: 780, margin: '0 auto' }}>
+          <section className="card stack" style={{ maxWidth: 820, margin: '0 auto', gap: 12 }}>
             <div className="row-between">
               <div>
                 <h2 style={{ margin: 0, fontSize: 20, fontWeight: 900 }}>
@@ -352,6 +604,7 @@ export function MatchBroadcast({
               </div>
             )}
 
+            {/* Halves + Key Conversions including Plant/Defuse */}
             <div className="pillars-strip-5 num">
               <div className="pillar-mini-btn"><span>进攻</span><strong>{reviewToShow.halves.attackWon}-{reviewToShow.halves.attackLost}</strong></div>
               <div className="pillar-mini-btn"><span>防守</span><strong>{reviewToShow.halves.defenseWon}-{reviewToShow.halves.defenseLost}</strong></div>
@@ -359,6 +612,36 @@ export function MatchBroadcast({
               <div className="pillar-mini-btn"><span>首杀</span><strong>{reviewToShow.conversions.openingDuelWins}/{reviewToShow.conversions.openingDuelTotal}</strong></div>
               <div className="pillar-mini-btn"><span>翻盘</span><strong>{reviewToShow.conversions.thriftyWins}</strong></div>
             </div>
+
+            <div className="row" style={{ gap: 8 }}>
+              <span className="badge badge-amber num">
+                下包转化：{formatPct(reviewToShow.conversions.plantWon, reviewToShow.conversions.plantTotal)}
+              </span>
+              <span className="badge badge-green num">
+                拆包转化：{formatPct(reviewToShow.conversions.defuseWon, reviewToShow.conversions.defuseTotal)}
+              </span>
+            </div>
+
+            {/* 10-Player Box Score Table */}
+            {reviewToShow.playerStats && reviewToShow.playerStats.length > 0 &&
+              renderBoxScoreTable(reviewToShow.playerStats, reviewToShow.mvpPlayerId)}
+
+            {/* Card Highlights (Diamond Moments / Gold Traits) */}
+            {reviewToShow.cardHighlights && reviewToShow.cardHighlights.length > 0 && (
+              <div className="card-subtle stack" style={{ gap: 6 }}>
+                <strong style={{ fontSize: 13 }}>高光触发（明星时刻 / 特性）</strong>
+                <div className="row" style={{ gap: 6 }}>
+                  {reviewToShow.cardHighlights.map((ch, idx) => (
+                    <span
+                      key={`${ch.playerName}-${ch.name}-${idx}`}
+                      className={`badge ${ch.kind === 'moment' ? 'badge-cyan' : 'badge-amber'}`}
+                    >
+                      {ch.kind === 'moment' ? '★' : '◆'} {ch.playerName} · {ch.name} ×{ch.count}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
 
             <div className="card-subtle stack" style={{ gap: 5 }}>
               <strong style={{ fontSize: 13 }}>战术对位战绩</strong>
@@ -384,6 +667,27 @@ export function MatchBroadcast({
               </div>
             )}
 
+            {/* Coach / Match Decision Attributions */}
+            {reviewToShow.attributions && reviewToShow.attributions.length > 0 && (
+              <div className="stack" style={{ gap: 5 }}>
+                <strong style={{ fontSize: 13 }}>关键决策归因</strong>
+                {reviewToShow.attributions.slice(0, 6).map((attr) => (
+                  <div
+                    key={attr.id}
+                    className={`attribution-banner ${
+                      attr.impact === 'negative' ? 'amber' : attr.impact === 'neutral' ? 'blue' : ''
+                    }`}
+                  >
+                    <strong>
+                      {attr.title}
+                      {attr.deltaHint ? ` (${attr.deltaHint})` : ''}
+                    </strong>
+                    <span>{attr.detail}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+
             <button
               type="button"
               className="btn btn-primary btn-full"
@@ -393,8 +697,8 @@ export function MatchBroadcast({
                 } else {
                   setLatestReview(null);
                   setLatestSettlement(null);
+                  setPendingReview(null);
                   setActiveFrame(null);
-                  setLiveSnap(null);
                   setCanvasVisible(false);
                   setCanvasDone(true);
                 }
@@ -404,324 +708,156 @@ export function MatchBroadcast({
             </button>
           </section>
         ) : (
-          /* ==================== REDESIGNED CONSTANT-HEIGHT ARENA + FLASH TICKER ==================== */
-          <div className="two-col">
-            <div className="stack">
-              {/* Arena Shell: Header + Fixed-Size Stage + Live Round Flash Ticker */}
-              <section className="arena-shell">
-                {/* Compact Header: Map / Eco / Mode Switch */}
-                <div className="row-between" style={{ gap: 6 }}>
-                  <div className="row" style={{ gap: 5, flexWrap: 'nowrap', minWidth: 0 }}>
-                    <strong style={{ fontSize: 14, whiteSpace: 'nowrap' }}>{mapMeta?.name ?? ''}</strong>
-                    {displayedFrame && (
-                      <span className="badge badge-blue" style={{ fontSize: 11 }}>
-                        {displayedFrame.homeSide === 'attack' ? '攻' : '防'}·{ECO_LABELS[displayedFrame.homeEconomyPlan] ?? displayedFrame.homeEconomyPlan}
-                      </span>
-                    )}
-                    {displayedFrame && (
-                      <span className="badge num" style={{ fontSize: 11 }}>
-                        ${displayedFrame.homeAvgMoney}/${displayedFrame.awayAvgMoney}
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="segmented" style={{ padding: 2 }}>
-                    {(['summary', 'highlights', 'full'] as WatchMode[]).map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        style={{ padding: '4px 8px', fontSize: 12 }}
-                        aria-pressed={watchMode === m}
-                        onClick={() => {
-                          setWatchMode(m);
-                          if (m === 'full' && activeFrame?.events) {
-                            setCanvasVisible(true);
-                            setCanvasAutoPlay(true);
-                            setCanvasDone(false);
-                          } else if (m === 'summary') {
-                            setCanvasVisible(false);
-                            setCanvasDone(true);
-                          }
-                        }}
-                      >
-                        {m === 'summary' ? '速报' : m === 'highlights' ? '关键' : '全场'}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* Status Alerts: Timeout Burst / Halftime / Losing Streak Hint */}
-                {(live.timeoutBurstRoundsLeft > 0 || isHalftime || suggestTimeout) && (
-                  <div className="row-between" style={{ gap: 6 }}>
-                    {live.timeoutBurstRoundsLeft > 0 && (
-                      <span className="badge badge-green">暂停爆发生效中 · 剩 {live.timeoutBurstRoundsLeft} 分</span>
-                    )}
-                    {suggestTimeout && (
-                      <button
-                        type="button"
-                        className="badge badge-amber"
-                        style={{ cursor: 'pointer' }}
-                        onClick={() => handleOpenPause('timeout')}
-                      >
-                        已连丢 {homeLossStreak} 分 · 点此叫暂停止血
-                      </button>
-                    )}
-                    {isHalftime && (
-                      <button type="button" className="btn btn-amber btn-sm" onClick={() => handleOpenPause('halftime')}>
-                        中场免费调整
-                      </button>
-                    )}
-                  </div>
-                )}
-
-                {/* Constant-Height Stage (NEVER shrinks or jumps!) */}
-                {mapMeta && canvasVisible && activeFrame?.events ? (
-                  <TacticalCanvasBoard
-                    mapMeta={mapMeta}
-                    frame={activeFrame}
-                    autoPlayOnLoad={canvasAutoPlay}
-                    onSnapshotChange={setLiveSnap}
-                    onPlaybackComplete={() => setCanvasDone(true)}
-                  />
-                ) : (
-                  mapMeta && (
-                    <div className="arena-stage-fixed">
-                      <img
-                        src={assetUrl(mapMeta.visualAsset)}
-                        alt={mapMeta.name}
-                        style={{ width: '100%', height: '100%', objectFit: 'contain', padding: 8 }}
-                      />
-                      <div className="arena-summary-overlay">
-                        <div className="row-between">
-                          <span className="badge" style={{ background: 'rgba(255,255,255,0.92)' }}>
-                            {displayedFrame ? `第 ${displayedFrame.round} 分战报` : '准备开球'}
-                          </span>
-                          {displayedFrame && (
-                            <span className={`badge ${displayedFrame.homeWon ? 'badge-blue' : 'badge-red'}`}>
-                              {displayedFrame.homeWon ? `${season.clubId} 得分` : `${match.awayRoster.name} 得分`}
-                            </span>
-                          )}
-                        </div>
-
-                        {displayedFrame ? (
-                          <div className="row-between" style={{ gap: 8 }}>
-                            <strong style={{ fontSize: 14, color: 'var(--ink)' }}>{displayedFrame.summary}</strong>
-                            <button
-                              type="button"
-                              className="btn btn-primary btn-sm"
-                              style={{ minHeight: 32 }}
-                              onClick={() => void handleOpenRoundReplay(match.currentMapIndex, displayedFrame.round)}
-                            >
-                              <IconPlay size={13} /> 2D 回放
-                            </button>
-                          </div>
-                        ) : (
-                          <div style={{ textAlign: 'center', fontSize: 13, fontWeight: 800, color: 'var(--ink-secondary)' }}>
-                            点击底部“下一分”或“自动”开始本图比赛
-                          </div>
-                        )}
-                      </div>
-                    </div>
-                  )
-                )}
-
-                {/* LIVE ROUND FLASH TICKER (当分核心速报条 — always legible even in fast advance!) */}
-                {roundFlash && displayedFrame && (
-                  <div className={`round-flash-ticker ${displayedFrame.homeWon ? 'win' : 'loss'}`}>
-                    <div className="row-between" style={{ gap: 6 }}>
-                      <strong style={{ fontSize: 13 }}>{roundFlash.headline}</strong>
-                      <span className={`flash-chip ${roundFlash.matchupTone === 'good' ? 'good' : roundFlash.matchupTone === 'bad' ? 'bad' : ''}`}>
-                        {roundFlash.matchupLabel}
-                      </span>
-                    </div>
-                    {roundFlash.chips.length > 0 && (
-                      <div className="flash-chips-row">
-                        {roundFlash.chips.map((c, idx) => (
-                          <span key={idx} className={`flash-chip ${c.tone === 'neutral' ? '' : c.tone}`}>
-                            {c.text}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {autoPlay && !canvasVisible && (
-                      <div className="auto-progress-rail" aria-hidden="true">
-                        <div key={displayedFrame.round} className="auto-progress-fill" />
-                      </div>
-                    )}
-                  </div>
-                )}
-              </section>
-
-              {/* Mobile Segmented Panel (History / 10-Unit HUD / Full Events) */}
-              <div className="segmented mobile-only-seg" style={{ width: '100%' }}>
-                <button type="button" style={{ flex: 1 }} aria-pressed={lowerTab === 'history'} onClick={() => setLowerTab('history')}>
-                  回合速记 ({currentRounds.length})
-                </button>
-                <button type="button" style={{ flex: 1 }} aria-pressed={lowerTab === 'roster'} onClick={() => setLowerTab('roster')}>
-                  10人阵容
-                </button>
-                <button type="button" style={{ flex: 1 }} aria-pressed={lowerTab === 'events'} onClick={() => setLowerTab('events')}>
-                  全事件
-                </button>
-              </div>
-
-              {/* Mobile Tab Content */}
-              <div className="mobile-only-block">
-                {lowerTab === 'history' && renderRoundHistory()}
-                {lowerTab === 'roster' &&
-                  (liveSnap ? (
-                    <EsportsRosterHud homeTeamName={season.clubId} awayTeamName={match.awayRoster.name} units={liveSnap.units} />
-                  ) : (
-                    <section className="card" style={{ textAlign: 'center', fontSize: 12, color: 'var(--ink-muted)' }}>
-                      打开任意回合 2D 回放后实时同步 10 名选手血量、武器与大招
-                    </section>
-                  ))}
-                {lowerTab === 'events' && renderCommentary()}
-              </div>
-
-              {/* Desktop Left Column HUD */}
-              <div className="desktop-only-col stack">
-                {liveSnap && (
-                  <EsportsRosterHud homeTeamName={season.clubId} awayTeamName={match.awayRoster.name} units={liveSnap.units} />
-                )}
-              </div>
-            </div>
-
-            {/* Desktop Right Column: Commentary + Round History */}
-            <div className="desktop-only-col stack">
-              {renderCommentary()}
-              {renderRoundHistory()}
-            </div>
-          </div>
+          <LiveSpectatorPane
+            mapMeta={mapMeta}
+            homeClubId={season.clubId}
+            awayTeamName={match.awayRoster.name}
+            watchMode={watchMode}
+            onChangeWatchMode={handleChangeWatchMode}
+            activeFrame={activeFrame}
+            displayedFrame={displayedFrame}
+            canvasVisible={canvasVisible}
+            canvasAutoPlay={canvasAutoPlay}
+            isLiveAnimating={isLiveAnimating}
+            hasPendingReview={Boolean(pendingReview)}
+            autoPlay={autoPlay}
+            alertSlot={alertNode}
+            roundHistorySlot={roundHistoryNode}
+            visibleRoundCount={visibleRounds.length}
+            onPlaybackComplete={handlePlaybackComplete}
+            onSkipToReview={flushPendingReview}
+            onOpenRoundReplay={(roundNum) => void handleOpenRoundReplay(roundNum)}
+          />
         )}
       </div>
 
-      {/* Sleek Single-Row Bottom Live Control Dock (~60px!) */}
-      {!reviewToShow && match.status === 'live' && (
+      {/* Sleek Single-Row Bottom Live Control Dock */}
+      {!reviewToShow && (match.status === 'live' || pendingReview) && (
         <div className="match-dock-compact">
-          <div className="match-dock-row">
-            <button
-              type="button"
-              className={`btn btn-amber ${suggestTimeout ? 'timeout-alert-pulse' : ''}`}
-              disabled={busy || !canTimeout}
-              onClick={() => handleOpenPause('timeout')}
-            >
-              <IconTimeout size={15} />
-              <span>暂停({timeoutsRemaining})</span>
-            </button>
-            <button
-              type="button"
-              className={`btn ${autoPlay ? 'btn-danger-soft' : ''}`}
-              disabled={busy}
-              onClick={() => setAutoPlay((v) => !v)}
-            >
-              {autoPlay ? <IconPause size={14} /> : <IconPlay size={14} />}
-              <span>{autoPlay ? '停' : '自动'}</span>
-            </button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={busy}
-              onClick={() => void runSingleStep()}
-            >
-              下一分
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={busy}
-              onClick={handleSimulateRest}
-            >
-              <IconFastForward size={14} />
-              <span>结算</span>
-            </button>
-          </div>
+          {pendingReview ? (
+            <div className="match-dock-row" style={{ gridTemplateColumns: '1fr' }}>
+              <button type="button" className="btn btn-primary btn-full" onClick={flushPendingReview}>
+                跳过终局回放 · 立即查看本图复盘
+              </button>
+            </div>
+          ) : (
+            <div className="match-dock-row">
+              <button
+                type="button"
+                className={`btn btn-amber ${suggestTimeout ? 'timeout-alert-pulse' : ''}`}
+                disabled={busy || !canTimeout}
+                onClick={() => handleOpenPause('timeout')}
+              >
+                <IconTimeout size={15} />
+                <span>暂停({timeoutsRemaining})</span>
+              </button>
+              <button
+                type="button"
+                className={`btn ${autoPlay ? 'btn-danger-soft' : ''}`}
+                disabled={busy}
+                onClick={() => setAutoPlay((v) => !v)}
+              >
+                {autoPlay ? <IconPause size={14} /> : <IconPlay size={14} />}
+                <span>{autoPlay ? '停' : '自动'}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={busy}
+                onClick={() => void runSingleStep()}
+              >
+                下一分
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={busy}
+                onClick={() => void handleSimulateRest()}
+              >
+                <IconFastForward size={14} />
+                <span>结算</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
-      {/* ==================== HALF-SCREEN PAUSE / HALFTIME DRAWER ==================== */}
-      {showPauseDrawer && (
-        <div className="sheet-backdrop" onClick={() => setShowPauseDrawer(null)}>
-          <div className="sheet-panel half-transparent stack" onClick={(e) => e.stopPropagation()}>
-            <div className="row-between" style={{ flexWrap: 'nowrap', gap: 8 }}>
-              <strong style={{ fontSize: 15, minWidth: 0 }}>
-                {showPauseDrawer === 'timeout' ? '战术暂停（首推 76%）' : '中场免费调整'}
-              </strong>
-              <button type="button" className="btn btn-sm" style={{ flexShrink: 0 }} onClick={() => setShowPauseDrawer(null)}>
-                取消
+      {/* ==================== ACCESSIBLE HALF-SCREEN PAUSE / HALFTIME DRAWER ==================== */}
+      <BottomSheet
+        open={Boolean(showPauseDrawer)}
+        onClose={() => setShowPauseDrawer(null)}
+        title={showPauseDrawer === 'timeout' ? '战术暂停（首推 76%）' : '中场免费调整'}
+        closeLabel="取消"
+        halfTransparent
+      >
+        {homeLossStreak >= 2 && showPauseDrawer === 'timeout' && (
+          <div className="attribution-banner amber" style={{ padding: '6px 10px' }}>
+            <strong>连丢 {homeLossStreak} 分 · 建议变阵止血</strong>
+            <span>将克制对手的战术置顶，并结合经济指令打断对手节奏。</span>
+          </div>
+        )}
+
+        <div className="card-subtle stack" style={{ gap: 6 }}>
+          <strong style={{ fontSize: 12 }}>下回合经济指令</strong>
+          <div className="segmented" style={{ width: '100%' }}>
+            {(
+              [
+                ['normal', '常规'],
+                ['force', '强起抢势'],
+                ['save', '保枪存钱'],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                style={{ flex: 1 }}
+                aria-pressed={draftEco === key}
+                onClick={() => setDraftEco(key)}
+              >
+                {label}
               </button>
-            </div>
+            ))}
+          </div>
+        </div>
 
-            {homeLossStreak >= 2 && showPauseDrawer === 'timeout' && (
-              <div className="attribution-banner amber" style={{ padding: '6px 10px' }}>
-                <strong>连丢 {homeLossStreak} 分 · 建议变阵止血</strong>
-                <span>将克制对手的战术置顶，并结合经济指令打断对手节奏。</span>
-              </div>
-            )}
+        <div className="row-between">
+          <strong style={{ fontSize: 12 }}>临场战术置顶（下回合：{drawerSide === 'attack' ? '进攻方' : '防守方'}）</strong>
+          <div className="segmented">
+            <button type="button" aria-pressed={drawerSide === 'attack'} onClick={() => setDrawerSide('attack')}>
+              进攻
+            </button>
+            <button type="button" aria-pressed={drawerSide === 'defense'} onClick={() => setDrawerSide('defense')}>
+              防守
+            </button>
+          </div>
+        </div>
 
-            <div className="card-subtle stack" style={{ gap: 6 }}>
-              <strong style={{ fontSize: 12 }}>下回合经济指令</strong>
-              <div className="segmented" style={{ width: '100%' }}>
-                {(
-                  [
-                    ['normal', '常规'],
-                    ['force', '强起抢势'],
-                    ['save', '保枪存钱'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    style={{ flex: 1 }}
-                    aria-pressed={draftEco === key}
-                    onClick={() => setDraftEco(key)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            </div>
+        <TacticalPriorityList
+          side={drawerSide}
+          order={draftPriorities[drawerSide]}
+          proficiencies={season.tacticalProfile[drawerSide]}
+          onChange={(nextOrder) =>
+            setDraftPriorities((prev) => ({
+              ...prev,
+              [drawerSide]: nextOrder,
+            }))
+          }
+        />
 
-            <div className="row-between">
-              <strong style={{ fontSize: 12 }}>临场战术置顶</strong>
-              <div className="segmented">
-                <button type="button" aria-pressed={drawerSide === 'attack'} onClick={() => setDrawerSide('attack')}>
-                  进攻
-                </button>
-                <button type="button" aria-pressed={drawerSide === 'defense'} onClick={() => setDrawerSide('defense')}>
-                  防守
-                </button>
-              </div>
-            </div>
-
-            <TacticalPriorityList
-              side={drawerSide}
-              order={draftPriorities[drawerSide]}
-              proficiencies={season.tacticalProfile[drawerSide]}
-              onChange={(nextOrder) =>
-                setDraftPriorities((prev) => ({
-                  ...prev,
-                  [drawerSide]: nextOrder,
-                }))
-              }
+        <div className="sheet-sticky-footer stack" style={{ gap: 6 }}>
+          <label className="row" style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)', cursor: 'pointer' }}>
+            <input
+              type="checkbox"
+              checked={resumeAutoAfterPause}
+              onChange={(e) => setResumeAutoAfterPause(e.target.checked)}
             />
-
-            <div className="sheet-sticky-footer stack" style={{ gap: 6 }}>
-              <label className="row" style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)', cursor: 'pointer' }}>
-                <input
-                  type="checkbox"
-                  checked={resumeAutoAfterPause}
-                  onChange={(e) => setResumeAutoAfterPause(e.target.checked)}
-                />
-                <span>确认部署后立即继续自动推进</span>
-              </label>
-              <button type="button" className="btn btn-primary btn-full" disabled={busy} onClick={handleConfirmDrawer}>
-                确认部署并打下一分
-              </button>
-            </div>
-          </div>
+            <span>确认部署后立即继续自动推进</span>
+          </label>
+          <button type="button" className="btn btn-primary btn-full" disabled={busy} onClick={() => void handleConfirmDrawer()}>
+            确认部署并打下一分
+          </button>
         </div>
-      )}
+      </BottomSheet>
     </div>
   );
 }

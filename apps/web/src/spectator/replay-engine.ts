@@ -64,6 +64,7 @@ export interface KillFeedItem {
   killerAgent?: string;
   victim: string;
   victimAgent?: string;
+  assisters?: string[];
   side: Side;
   headshot: boolean;
   opening: boolean;
@@ -108,6 +109,9 @@ export interface CommentaryLine {
   highlight?: 'blue' | 'red' | 'amber' | 'cyan';
 }
 
+export const KILL_FEED_TTL_SEC = 5.5;
+const FLASH_BLIND_DURATION_SEC = 2.0;
+
 const MARKER_LABELS: Record<string, string> = {
   kill: '击杀',
   plant: '安放爆能器',
@@ -116,6 +120,61 @@ const MARKER_LABELS: Record<string, string> = {
   star_moment: '明星时刻',
   round_end: '回合结束',
 };
+
+interface ParsedStartUnit {
+  id: string;
+  name: string;
+  teamSlot: 'home' | 'away';
+  side: Side;
+  agent: string;
+  hp: number;
+  maxHp: number;
+  gun: number;
+  armor: string;
+  utilsLeft: number;
+  ult: number;
+  igl: boolean;
+  hasSpike: boolean;
+  x: number;
+  y: number;
+  facingRad: number;
+}
+
+const roundStartCache = new WeakMap<RoundFrameSummary, readonly ParsedStartUnit[]>();
+
+function getIndexedStartUnits(frame: RoundFrameSummary): readonly ParsedStartUnit[] {
+  const cached = roundStartCache.get(frame);
+  if (cached) return cached;
+
+  const events = frame.events ?? [];
+  const startEv = events.find((e) => e.type === 'round_start');
+  const rawUnits = (startEv?.units as Array<Record<string, unknown>> | undefined) ?? [];
+
+  const parsed: ParsedStartUnit[] = rawUnits.map((u) => {
+    const id = String(u.id);
+    return {
+      id,
+      name: String(u.name),
+      teamSlot: id.startsWith('A:') ? 'home' : 'away',
+      side: u.side as Side,
+      agent: String(u.agent),
+      hp: Number(u.hp ?? 100),
+      maxHp: Number(u.maxHp ?? 100),
+      gun: Number(u.gun ?? 0),
+      armor: String(u.armor ?? 'none'),
+      utilsLeft: Number(u.utils ?? 0),
+      ult: Number(u.ult ?? 0),
+      igl: Boolean(u.igl),
+      hasSpike: Boolean(u.carrier),
+      x: Number(u.x ?? 480),
+      y: Number(u.y ?? 480),
+      facingRad: Number(u.facing ?? 0),
+    };
+  });
+
+  roundStartCache.set(frame, parsed);
+  return parsed;
+}
 
 /**
  * Fixed timeline marker grouping (< 4.5% spacing so distinct kills/plants/defuses never collapse).
@@ -211,14 +270,16 @@ export function buildRoundCommentary(frame: RoundFrameSummary): CommentaryLine[]
       case 'whiff':
         lines.push({ t: ev.t, type: ev.type, text: `${ev.unit} 关键枪线出现失误` });
         break;
-      case 'kill':
+      case 'kill': {
+        const assisters = Array.isArray(ev.assisters) && ev.assisters.length > 0 ? `（助攻：${ev.assisters.join('/')}）` : '';
         lines.push({
           t: ev.t,
           type: ev.type,
-          text: `${ev.opening ? '[首杀] ' : ''}${ev.killer} 击杀 ${ev.victim}${ev.headshot ? '（爆头！）' : ''}`,
+          text: `${ev.opening ? '[首杀] ' : ''}${ev.killer} 击杀 ${ev.victim}${ev.headshot ? '（爆头！）' : ''}${assisters}`,
           highlight: ev.side === frame.homeSide ? 'blue' : 'red',
         });
         break;
+      }
       case 'spike_drop':
         lines.push({ t: ev.t, type: ev.type, text: `爆能器在 ${ev.unit} 阵亡处掉落！`, highlight: 'amber' });
         break;
@@ -259,8 +320,7 @@ export function computeReplaySnapshot(
   commentary: readonly CommentaryLine[]
 ): ReplaySnapshot {
   const events = frame.events ?? [];
-  const startEv = events.find((e) => e.type === 'round_start');
-  const rawUnits = (startEv?.units as Array<Record<string, any>> | undefined) ?? [];
+  const startUnits = getIndexedStartUnits(frame);
 
   const unitMap = new Map<string, ReplayUnitState>();
   const activeMoves = new Map<
@@ -278,39 +338,50 @@ export function computeReplaySnapshot(
     halfDefused: false,
   };
 
-  for (const u of rawUnits) {
-    const id = String(u.id);
+  for (const su of startUnits) {
     const unit: ReplayUnitState = {
-      id,
-      name: String(u.name),
-      teamSlot: id.startsWith('A:') ? 'home' : 'away',
-      side: u.side as Side,
-      agent: String(u.agent),
-      hp: Number(u.hp ?? 100),
-      maxHp: Number(u.maxHp ?? 100),
+      id: su.id,
+      name: su.name,
+      teamSlot: su.teamSlot,
+      side: su.side,
+      agent: su.agent,
+      hp: su.hp,
+      maxHp: su.maxHp,
       alive: true,
-      gun: Number(u.gun ?? 0),
-      armor: String(u.armor ?? 'none'),
-      utilsLeft: Number(u.utils ?? 0),
-      ult: Number(u.ult ?? 0),
-      igl: Boolean(u.igl),
-      hasSpike: Boolean(u.carrier),
+      gun: su.gun,
+      armor: su.armor,
+      utilsLeft: su.utilsLeft,
+      ult: su.ult,
+      igl: su.igl,
+      hasSpike: su.hasSpike,
       kills: 0,
-      x: Number(u.x ?? 480),
-      y: Number(u.y ?? 480),
-      prevX: Number(u.x ?? 480),
-      prevY: Number(u.y ?? 480),
-      facingRad: Number(u.facing ?? 0),
+      x: su.x,
+      y: su.y,
+      prevX: su.x,
+      prevY: su.y,
+      facingRad: su.facingRad,
       blinded: false,
       starMomentName: null,
     };
-    unitMap.set(id, unit);
+    unitMap.set(su.id, unit);
     if (unit.hasSpike) {
-      spike.carrierId = id;
+      spike.carrierId = su.id;
       spike.x = unit.x;
       spike.y = unit.y;
     }
   }
+
+  const getUnitPosAt = (u: ReplayUnitState, atT: number): { x: number; y: number } => {
+    const mv = activeMoves.get(u.id);
+    if (mv && u.alive) {
+      const prog = Math.min(1, Math.max(0, (atT - mv.startT) / (mv.endT - mv.startT)));
+      return {
+        x: mv.fromX + (mv.toX - mv.fromX) * prog,
+        y: mv.fromY + (mv.toY - mv.fromY) * prog,
+      };
+    }
+    return { x: u.x, y: u.y };
+  };
 
   const smokes: ReplaySmoke[] = [];
   const mollies: ReplayMolly[] = [];
@@ -326,7 +397,6 @@ export function computeReplaySnapshot(
     if (ev.type === 'move') {
       const u = unitMap.get(String(ev.unitId));
       if (!u) continue;
-      // Settle any prior move to its destination first
       const prior = activeMoves.get(u.id);
       if (prior) {
         u.x = prior.toX;
@@ -368,8 +438,36 @@ export function computeReplaySnapshot(
       const u = unitMap.get(String(ev.unitId));
       if (u && u.utilsLeft > 0) u.utilsLeft--;
       const age = t - ev.t;
+      const fx = Number(ev.x);
+      const fy = Number(ev.y);
       if (age <= 1.2) {
-        flashes.push({ x: Number(ev.x), y: Number(ev.y), alpha: Math.max(0, 1 - age / 1.2) });
+        flashes.push({ x: fx, y: fy, alpha: Math.max(0, 1 - age / 1.2) });
+      }
+      if (age <= FLASH_BLIND_DURATION_SEC) {
+        if (Array.isArray(ev.blindedIds)) {
+          for (const bid of ev.blindedIds) {
+            const target = unitMap.get(String(bid));
+            if (target && target.alive) target.blinded = true;
+          }
+        } else {
+          const hits = Number(ev.hits ?? 0);
+          if (hits > 0) {
+            const flashSide = ev.side as Side;
+            const candidates: Array<{ unit: ReplayUnitState; dist: number }> = [];
+            for (const cand of unitMap.values()) {
+              if (!cand.alive || cand.side === flashSide) continue;
+              const pos = getUnitPosAt(cand, ev.t);
+              const dist = Math.hypot(pos.x - fx, pos.y - fy);
+              if (dist <= 220) {
+                candidates.push({ unit: cand, dist });
+              }
+            }
+            candidates.sort((a, b) => a.dist - b.dist);
+            for (let i = 0; i < Math.min(hits, candidates.length); i++) {
+              candidates[i]!.unit.blinded = true;
+            }
+          }
+        }
       }
     } else if (ev.type === 'star_moment') {
       const u = unitMap.get(String(ev.unitId));
@@ -384,7 +482,8 @@ export function computeReplaySnapshot(
       const y2 = Number(ev.y2);
       if (shooter) shooter.facingRad = Math.atan2(y2 - y1, x2 - x1);
       if (ev.hit && victim && victim.alive) {
-        victim.hp = Math.max(1, victim.hp - 34);
+        const dmg = typeof ev.damage === 'number' && ev.damage > 0 ? ev.damage : 34;
+        victim.hp = Math.max(1, victim.hp - dmg);
       }
       if (age <= 0.45) {
         tracers.push({
@@ -410,21 +509,25 @@ export function computeReplaySnapshot(
       if (victim) {
         victim.alive = false;
         victim.hp = 0;
+        victim.blinded = false;
         victim.hasSpike = false;
         victim.deathX = Number(ev.x ?? victim.x);
         victim.deathY = Number(ev.y ?? victim.y);
       }
       focusPoint = { x: Number(ev.x ?? 480), y: Number(ev.y ?? 480) };
-      killFeed.push({
-        t: ev.t,
-        killer: String(ev.killer),
-        killerAgent: ev.killerAgent ? String(ev.killerAgent) : undefined,
-        victim: String(ev.victim),
-        victimAgent: ev.victimAgent ? String(ev.victimAgent) : undefined,
-        side: ev.side as Side,
-        headshot: Boolean(ev.headshot),
-        opening: Boolean(ev.opening),
-      });
+      if (t - ev.t <= KILL_FEED_TTL_SEC) {
+        killFeed.push({
+          t: ev.t,
+          killer: String(ev.killer),
+          killerAgent: ev.killerAgent ? String(ev.killerAgent) : undefined,
+          victim: String(ev.victim),
+          victimAgent: ev.victimAgent ? String(ev.victimAgent) : undefined,
+          assisters: Array.isArray(ev.assisters) ? ev.assisters.map(String) : undefined,
+          side: ev.side as Side,
+          headshot: Boolean(ev.headshot),
+          opening: Boolean(ev.opening),
+        });
+      }
     } else if (ev.type === 'spike_drop') {
       spike.status = 'dropped';
       spike.carrierId = null;
@@ -455,7 +558,6 @@ export function computeReplaySnapshot(
     }
   }
 
-  // Interpolate in-flight moves smoothly at fractional time t
   for (const u of unitMap.values()) {
     const mv = activeMoves.get(u.id);
     if (mv && u.alive) {

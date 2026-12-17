@@ -1,14 +1,21 @@
--- PostgreSQL 16 schema mirror for multi-instance production scaling
--- Mirrors apps/server/src/db.ts SQLite tables 1:1
+-- =============================================================================
+-- FUTURE MIGRATION REFERENCE ONLY (NOT USED BY CURRENT RUNTIME)
+-- =============================================================================
+-- The current production backend (`apps/server/src/db.ts`) runs on Node 26's
+-- built-in `node:sqlite` (WAL mode). This file is maintained solely as a
+-- PostgreSQL 16 schema reference for future multi-instance horizontal scaling.
+-- =============================================================================
 
 CREATE TABLE IF NOT EXISTS users (
   id TEXT PRIMARY KEY,
   username TEXT UNIQUE,
   password_hash TEXT,
   is_guest BOOLEAN NOT NULL DEFAULT TRUE,
+  token_version INTEGER NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(lower(username)) WHERE username IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS careers (
   user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -51,6 +58,7 @@ CREATE TABLE IF NOT EXISTS seasons (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_seasons_user ON seasons(user_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_seasons_one_active ON seasons(user_id) WHERE status IN ('drafting', 'active');
 
 CREATE TABLE IF NOT EXISTS stage_preps (
   id TEXT PRIMARY KEY,
@@ -62,6 +70,9 @@ CREATE TABLE IF NOT EXISTS stage_preps (
   event_json JSONB NOT NULL,
   event_choice_id TEXT,
   attributions_json JSONB NOT NULL,
+  next_match_buffs_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  preference_revealed BOOLEAN NOT NULL DEFAULT FALSE,
+  revision INTEGER NOT NULL DEFAULT 1,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE(season_id, stage_index)
 );
@@ -84,10 +95,12 @@ CREATE TABLE IF NOT EXISTS matches (
   map_prep_json JSONB NOT NULL,
   live_map_state_json JSONB NOT NULL,
   reviews_json JSONB NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_matches_season ON matches(season_id, stage_index);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_matches_one_open ON matches(season_id, stage_index) WHERE status != 'completed';
 
 CREATE TABLE IF NOT EXISTS match_rounds (
   id TEXT PRIMARY KEY,
@@ -95,6 +108,8 @@ CREATE TABLE IF NOT EXISTS match_rounds (
   map_index INTEGER NOT NULL,
   round_number INTEGER NOT NULL,
   frame_json JSONB NOT NULL,
+  summary_json JSONB,
+  event_count INTEGER,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE(match_id, map_index, round_number)
 );
@@ -107,6 +122,9 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   path TEXT NOT NULL,
   status_code INTEGER NOT NULL,
   response_json JSONB NOT NULL,
+  request_hash TEXT,
+  status TEXT NOT NULL DEFAULT 'done',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   PRIMARY KEY (user_id, idem_key, method, path)
 );
+CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);

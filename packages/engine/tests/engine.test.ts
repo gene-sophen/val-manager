@@ -184,3 +184,133 @@ test('fake tactic triggers fake_read or fake_pulled and all 20 international dia
   }
   assert.equal(sawFakeEvent, true, 'Fake tactic must emit fake_read or fake_pulled');
 });
+
+test('SEN & mapKnowledge measurably influence spatial combat win rate', () => {
+  const lowTeam = makeTeam('LOW', 0, {
+    team: { 羁绊: 50, 状态: 50, 熟练: 50 },
+    coach: { 战术: 45, 临场: 50, 声望: 50 },
+    mapKnowledge: Object.fromEntries(MAP_IDS.map((m) => [m, 35])) as Record<MapId, number>,
+  });
+  const highTeam = makeTeam('HIGH', 0, {
+    team: { 羁绊: 50, 状态: 50, 熟练: 50 },
+    coach: { 战术: 80, 临场: 50, 声望: 50 },
+    mapKnowledge: Object.fromEntries(MAP_IDS.map((m) => [m, 85])) as Record<MapId, number>,
+  });
+  const agents: [string, string, string, string, string] = ['捷风', '幽影', '猎枭', '奇乐', '雷兹'];
+
+  let highWins = 0;
+  let totalRounds = 0;
+  for (let i = 0; i < 12; i++) {
+    const res = runSpatialMatch({
+      seed: `sen-impact-${i}`,
+      mapId: 'ascent',
+      home: highTeam,
+      away: lowTeam,
+      homeInitialSide: i % 2 === 0 ? 'attack' : 'defense',
+      homeAgents: agents,
+      awayAgents: agents,
+      homePriorities: DEFAULT_PRIORITIES,
+      awayPriorities: DEFAULT_PRIORITIES,
+      disableAwayAutoAdaptation: true,
+    });
+    for (const r of res.rounds) {
+      totalRounds++;
+      if (r.homeWon) highWins++;
+    }
+  }
+  const winRate = highWins / totalRounds;
+  assert.ok(winRate > 0.56, `High SEN/mapKnowledge/coach.战术 team should clearly win more (>56%), got ${(winRate * 100).toFixed(1)}%`);
+});
+
+test('molly attribution, damage/assists events, economy directive preservation, and ult casting work cleanly', () => {
+  const home = makeTeam('EDG', 0, {
+    nextMatchBuffs: { [makeTeam('EDG', 0).players[0]!.playerId]: { aimBonus: 5 } },
+    preferenceRevealedToOpponent: true,
+  });
+  const away = makeTeam('BLG', 10);
+  const agents: [string, string, string, string, string] = ['雷兹', '炼狱', '猎枭', '奇乐', '蝰蛇'];
+
+  const session = createSpatialMatchSession({
+    seed: 'molly-econ-check',
+    mapId: 'sunset',
+    home,
+    away,
+    homeInitialSide: 'attack',
+    homeAgents: agents,
+    awayAgents: agents,
+    homePriorities: DEFAULT_PRIORITIES,
+    awayPriorities: DEFAULT_PRIORITIES,
+  });
+
+  // Step R1, then apply a timeout with explicit 'save' directive and verify R2 records it!
+  session.stepRound();
+  assert.equal(session.applyHomeTimeout({ economyDirective: 'save' }), true);
+  const r2 = session.stepRound();
+  assert.equal(r2.homeEconomyDirective, 'save', 'RoundFrame must preserve the actual economy directive used');
+  assert.equal(r2.homeEconomyPlan, 'eco', 'Save directive must force eco buy');
+  assert.equal(session.homeEconomyDirective, 'normal', 'Economy directive resets after being consumed');
+
+  session.playToEnd();
+
+  let sawShotWithDamage = false;
+  let sawKillWithAssistersArray = false;
+  let sawUltOrDiverseAbility = false;
+
+  for (const r of session.rounds) {
+    for (const ev of r.events) {
+      if (ev.type === 'kill') {
+        assert.notEqual(ev.killer, '区域技能', 'Molly kills must attribute real player name, never 区域技能');
+        assert.notEqual(ev.killerId, 'molly', 'Molly kills must attribute real killerId');
+        assert.ok(Array.isArray(ev.assisters), 'Kill events must expose assisters array');
+        sawKillWithAssistersArray = true;
+      }
+      if (ev.type === 'shot' && ev.hit === true && typeof ev.damage === 'number' && ev.damage > 0) {
+        sawShotWithDamage = true;
+      }
+      if (ev.type === 'ult' || ev.type === 'recon' || ev.type === 'trap' || ev.type === 'dash') {
+        sawUltOrDiverseAbility = true;
+      }
+    }
+  }
+  assert.equal(sawShotWithDamage, true, 'Hit shots must emit positive damage');
+  assert.equal(sawKillWithAssistersArray, true, 'Kills must include assisters field');
+  assert.equal(sawUltOrDiverseAbility, true, 'Engine must cast diverse agent-kit abilities / ultimates');
+});
+
+test('all 9 maps stay balanced within realistic Valorant range in mirror simulation', () => {
+  const team = makeTeam('MIR', 0);
+  const agents: [string, string, string, string, string] = ['捷风', '幽影', '猎枭', '奇乐', '铁臂'];
+  // Exact 0-matchup rotation covering all 5 attack & 5 defense tactics equally
+  const rotations: TacticalPriorities[] = [
+    { attack: [0, 1, 2, 3, 4], defense: [4, 3, 0, 2, 1] },
+    { attack: [1, 2, 3, 4, 0], defense: [3, 0, 2, 1, 4] },
+    { attack: [2, 3, 4, 0, 1], defense: [0, 2, 1, 4, 3] },
+    { attack: [3, 4, 0, 1, 2], defense: [2, 1, 4, 3, 0] },
+    { attack: [4, 0, 1, 2, 3], defense: [1, 4, 3, 0, 2] },
+  ];
+  for (const mapId of MAP_IDS) {
+    let atk = 0;
+    let total = 0;
+    for (let i = 0; i < 5; i++) {
+      const p = rotations[i]!;
+      const res = runSpatialMatch({
+        seed: `bal-test-${mapId}-${i}`,
+        mapId,
+        home: team,
+        away: team,
+        homeInitialSide: i % 2 === 0 ? 'attack' : 'defense',
+        homeAgents: agents,
+        awayAgents: agents,
+        homePriorities: p,
+        awayPriorities: p,
+        disableAwayAutoAdaptation: true,
+      });
+      for (const r of res.rounds) {
+        total++;
+        if (r.winner === 'atk') atk++;
+      }
+    }
+    const rate = atk / total;
+    assert.ok(rate >= 0.34 && rate <= 0.66, `${mapId} mirror ATK rate ${(rate * 100).toFixed(1)}% out of sane bounds`);
+  }
+});

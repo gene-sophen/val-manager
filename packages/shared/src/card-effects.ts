@@ -75,14 +75,12 @@ export const GOLD_TRAIT_RULES: Record<string, GoldTraitRule> = {
   重炮手: { name: '重炮手', condition: 'multikill', buff: { aim: 6 } },
   大场面先生: { name: '大场面先生', condition: 'match-point', buff: { aim: 4, syn: 4, sen: 4 } },
   残局大师: { name: '残局大师', condition: 'clutch', buff: { sen: 6 } },
-  孤胆英雄: { name: '孤胆英雄', condition: 'last-alive', buff: { aim: 5, sen: 5 } },
   黏合剂: { name: '黏合剂', condition: 'combo', buff: { syn: 6 } },
   补枪手: { name: '补枪手', condition: 'trade', buff: { syn: 6 } },
   定海神针: { name: '定海神针', condition: 'loss-streak', buff: { aim: 3, syn: 3, sen: 3 } },
   老六: { name: '老六', condition: 'ambush', buff: { sen: 6 } },
   铁壁: { name: '铁壁', condition: 'defense', buff: { syn: 4, sen: 4 } },
   读心者: { name: '读心者', condition: 'information', buff: { sen: 6 } },
-  'Eco 刺客': { name: 'Eco 刺客', condition: 'eco', buff: { aim: 6 } },
 };
 
 /**

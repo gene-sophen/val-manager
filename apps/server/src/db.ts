@@ -7,6 +7,7 @@ export interface DbUser {
   username: string | null;
   password_hash: string | null;
   is_guest: number;
+  token_version: number;
   created_at: string;
   updated_at: string;
 }
@@ -62,6 +63,9 @@ export interface DbStagePrep {
   event_json: string;
   event_choice_id: string | null;
   attributions_json: string;
+  next_match_buffs_json: string;
+  preference_revealed: number;
+  revision: number;
   updated_at: string;
 }
 
@@ -83,6 +87,7 @@ export interface DbMatch {
   map_prep_json: string;
   live_map_state_json: string;
   reviews_json: string;
+  revision: number;
   created_at: string;
   updated_at: string;
 }
@@ -94,11 +99,14 @@ export interface DbIdempotencyRecord {
   path: string;
   status_code: number;
   response_json: string;
+  request_hash: string | null;
+  status: string;
   created_at: string;
 }
 
 const SCHEMA_SQL = `
 PRAGMA journal_mode = WAL;
+PRAGMA synchronous = NORMAL;
 PRAGMA foreign_keys = ON;
 PRAGMA busy_timeout = 5000;
 
@@ -107,6 +115,7 @@ CREATE TABLE IF NOT EXISTS users (
   username TEXT UNIQUE,
   password_hash TEXT,
   is_guest INTEGER NOT NULL DEFAULT 1,
+  token_version INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -163,6 +172,9 @@ CREATE TABLE IF NOT EXISTS stage_preps (
   event_json TEXT NOT NULL,
   event_choice_id TEXT,
   attributions_json TEXT NOT NULL,
+  next_match_buffs_json TEXT NOT NULL DEFAULT '{}',
+  preference_revealed INTEGER NOT NULL DEFAULT 0,
+  revision INTEGER NOT NULL DEFAULT 1,
   updated_at TEXT NOT NULL,
   UNIQUE(season_id, stage_index)
 );
@@ -185,6 +197,7 @@ CREATE TABLE IF NOT EXISTS matches (
   map_prep_json TEXT NOT NULL,
   live_map_state_json TEXT NOT NULL,
   reviews_json TEXT NOT NULL,
+  revision INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -196,6 +209,8 @@ CREATE TABLE IF NOT EXISTS match_rounds (
   map_index INTEGER NOT NULL,
   round_number INTEGER NOT NULL,
   frame_json TEXT NOT NULL,
+  summary_json TEXT,
+  event_count INTEGER,
   created_at TEXT NOT NULL,
   UNIQUE(match_id, map_index, round_number)
 );
@@ -208,10 +223,28 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   path TEXT NOT NULL,
   status_code INTEGER NOT NULL,
   response_json TEXT NOT NULL,
+  request_hash TEXT,
+  status TEXT NOT NULL DEFAULT 'done',
   created_at TEXT NOT NULL,
   PRIMARY KEY (user_id, idem_key, method, path)
 );
 `;
+
+const POST_MIGRATION_INDEXES_SQL = `
+CREATE INDEX IF NOT EXISTS idx_idempotency_created ON idempotency_keys(created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users(lower(username)) WHERE username IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_seasons_one_active ON seasons(user_id) WHERE status IN ('drafting', 'active');
+CREATE UNIQUE INDEX IF NOT EXISTS idx_matches_one_open ON matches(season_id, stage_index) WHERE status != 'completed';
+`;
+
+export function isSqliteConstraintError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const code = (err as { errcode?: number; code?: string }).code;
+  return (
+    code === 'ERR_SQLITE_ERROR' &&
+    (err.message.includes('UNIQUE constraint failed') || err.message.includes('SQLITE_CONSTRAINT'))
+  ) || err.message.includes('UNIQUE constraint failed');
+}
 
 export class ServerDatabase {
   readonly sqlite: DatabaseSync;
@@ -224,6 +257,31 @@ export class ServerDatabase {
     }
     this.sqlite = new DatabaseSync(dbPath);
     this.sqlite.exec(SCHEMA_SQL);
+    this.runMigrations();
+    this.sqlite.exec(POST_MIGRATION_INDEXES_SQL);
+  }
+
+  private hasColumn(table: string, column: string): boolean {
+    const rows = this.sqlite.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    return rows.some((r) => r.name === column);
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    if (!this.hasColumn(table, column)) {
+      this.sqlite.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
+  }
+
+  private runMigrations(): void {
+    this.ensureColumn('users', 'token_version', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('matches', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('stage_preps', 'revision', 'INTEGER NOT NULL DEFAULT 1');
+    this.ensureColumn('stage_preps', 'next_match_buffs_json', "TEXT NOT NULL DEFAULT '{}'");
+    this.ensureColumn('stage_preps', 'preference_revealed', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('match_rounds', 'summary_json', 'TEXT');
+    this.ensureColumn('match_rounds', 'event_count', 'INTEGER');
+    this.ensureColumn('idempotency_keys', 'request_hash', 'TEXT');
+    this.ensureColumn('idempotency_keys', 'status', "TEXT NOT NULL DEFAULT 'done'");
   }
 
   transaction<T>(fn: () => T): T {
@@ -233,7 +291,11 @@ export class ServerDatabase {
       this.sqlite.exec('COMMIT');
       return res;
     } catch (err) {
-      this.sqlite.exec('ROLLBACK');
+      try {
+        this.sqlite.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure if SQLite already rolled back the transaction
+      }
       throw err;
     }
   }
@@ -244,6 +306,14 @@ export class ServerDatabase {
   }
 
   close(): void {
+    try {
+      this.sqlite.exec('PRAGMA optimize;');
+      if (this.dbPath !== ':memory:') {
+        this.sqlite.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+      }
+    } catch {
+      // Ignore cleanup errors on already-closed or read-only handles
+    }
     this.sqlite.close();
   }
 }

@@ -8,7 +8,7 @@ interface AccountViewProps {
   onBind: (username: string, password: string) => Promise<void>;
   onLogin: (username: string, password: string) => Promise<void>;
   onImportLegacy: (jsonText: string) => Promise<void>;
-  onLogout: () => void;
+  onLogout: () => Promise<void>;
 }
 
 export function AccountView({
@@ -37,7 +37,12 @@ export function AccountView({
         </div>
 
         <div className="pillars-strip-5 num" style={{ gridTemplateColumns: 'repeat(3, 1fr)' }}>
-          <div className="pillar-mini-btn"><span>教练三维</span><strong>{Math.round(career.coach.战术)}/{Math.round(career.coach.临场)}</strong></div>
+          <div className="pillar-mini-btn">
+            <span>战术 / 临场 / 声望</span>
+            <strong>
+              {Math.round(career.coach.战术)}/{Math.round(career.coach.临场)}/{Math.round(career.coach.声望)}
+            </strong>
+          </div>
           <div className="pillar-mini-btn"><span>已收图鉴</span><strong>{career.unlockedCardIds.length}</strong></div>
           <div className="pillar-mini-btn"><span>历史赛年</span><strong>{career.seasonHistory.length}</strong></div>
         </div>
@@ -55,8 +60,8 @@ export function AccountView({
           >
             <strong style={{ fontSize: 13 }}>绑定正式账号（无损同步手机与电脑）</strong>
             <div className="row" style={{ gap: 6 }}>
-              <input className="input" style={{ flex: 1, minHeight: 36 }} placeholder="用户名" value={bindUser} onChange={(e) => setBindUser(e.target.value)} required />
-              <input className="input" style={{ flex: 1, minHeight: 36 }} type="password" placeholder="密码(≥6位)" value={bindPass} onChange={(e) => setBindPass(e.target.value)} required />
+              <input className="input" style={{ flex: 1, minHeight: 38 }} placeholder="用户名" value={bindUser} onChange={(e) => setBindUser(e.target.value)} required />
+              <input className="input" style={{ flex: 1, minHeight: 38 }} type="password" placeholder="密码(≥6位)" value={bindPass} onChange={(e) => setBindPass(e.target.value)} required />
             </div>
             <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>
               立即绑定
@@ -65,8 +70,8 @@ export function AccountView({
         ) : (
           <div className="card-subtle row-between">
             <span style={{ fontSize: 13, fontWeight: 700 }}>已登录：{user.username}</span>
-            <button type="button" className="btn btn-sm btn-danger-soft" onClick={onLogout}>
-              退出
+            <button type="button" className="btn btn-sm btn-danger-soft" disabled={busy} onClick={() => void onLogout()}>
+              退出登录
             </button>
           </div>
         )}
@@ -86,8 +91,8 @@ export function AccountView({
             }}
           >
             <div className="row" style={{ gap: 6 }}>
-              <input className="input" style={{ flex: 1, minHeight: 36 }} placeholder="用户名" value={loginUser} onChange={(e) => setLoginUser(e.target.value)} required />
-              <input className="input" style={{ flex: 1, minHeight: 36 }} type="password" placeholder="密码" value={loginPass} onChange={(e) => setLoginPass(e.target.value)} required />
+              <input className="input" style={{ flex: 1, minHeight: 38 }} placeholder="用户名" value={loginUser} onChange={(e) => setLoginUser(e.target.value)} required />
+              <input className="input" style={{ flex: 1, minHeight: 38 }} type="password" placeholder="密码" value={loginPass} onChange={(e) => setLoginPass(e.target.value)} required />
             </div>
             <button type="submit" className="btn btn-sm" disabled={busy}>
               切换登录

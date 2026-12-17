@@ -1,8 +1,11 @@
 {
   "name": "val-manager",
-  "version": "1.0.0-m1",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=26.0.0"
+  },
   "workspaces": [
     "packages/*",
     "apps/*"
@@ -10,6 +13,7 @@
   "scripts": {
     "prebake": "node tools/prebake-maps.ts",
     "balance": "node tools/balance-cli.ts",
+    "typecheck": "npx tsc --noEmit -p apps/server/tsconfig.json && npx tsc --noEmit -p apps/web/tsconfig.json",
     "build:web": "npm --workspace @val-manager/web run build",
     "start:server": "node apps/server/src/main.ts",
     "test:m1": "node --test packages/shared/tests/*.test.ts packages/engine/tests/*.test.ts packages/game-core/tests/*.test.ts",

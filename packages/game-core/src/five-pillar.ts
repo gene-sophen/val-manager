@@ -29,9 +29,10 @@ function teamPlayerMean(team: TeamRosterInput): number {
   let sum = 0;
   for (const p of team.players) {
     const buff = team.seasonalBuffs?.[p.playerId];
-    const aim = clamp(p.AIM + (buff?.aimBonus ?? 0));
-    const syn = clamp(p.SYN + (buff?.synBonus ?? 0));
-    const sen = clamp(p.SEN + (buff?.senBonus ?? 0));
+    const nextBuff = team.nextMatchBuffs?.[p.playerId];
+    const aim = clamp(p.AIM + (buff?.aimBonus ?? 0) + (nextBuff?.aimBonus ?? 0));
+    const syn = clamp(p.SYN + (buff?.synBonus ?? 0) + (nextBuff?.synBonus ?? 0));
+    const sen = clamp(p.SEN + (buff?.senBonus ?? 0) + (nextBuff?.senBonus ?? 0));
     sum += 0.42 * aim + 0.30 * syn + 0.28 * sen;
   }
   return sum / team.players.length;

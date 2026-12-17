@@ -94,6 +94,8 @@ export interface TeamRosterInput {
   tacticalProfile: TacticalProfile;
   tacticPriorities?: TacticalPriorities;
   seasonalBuffs?: Record<string, SeasonalPlayerBuff>;
+  nextMatchBuffs?: Record<string, { aimBonus?: number; synBonus?: number; senBonus?: number }>;
+  preferenceRevealedToOpponent?: boolean;
   iglPlayerId?: string;
   archetype?: AiArchetypeId;
 }
@@ -196,6 +198,24 @@ export interface TacticalMatchupStat {
   worstAgainst?: string;
 }
 
+export interface PlayerBoxScore {
+  playerId: string;
+  name: string;
+  side: 'home' | 'away';
+  agent: string;
+  kills: number;
+  deaths: number;
+  assists: number;
+  firstKills: number;
+  firstDeaths: number;
+  headshots: number;
+  hsPct: number;
+  damage: number;
+  adr: number;
+  acs: number;
+  clutchesWon: number;
+}
+
 export interface MatchReviewSummary {
   mapId: MapId;
   scoreHome: number;
@@ -233,6 +253,8 @@ export interface MatchReviewSummary {
     count: number;
   }>;
   attributions: DecisionAttribution[];
+  playerStats?: PlayerBoxScore[];
+  mvpPlayerId?: string | null;
 }
 
 export type StagePrepActionId =

@@ -40,6 +40,43 @@ export interface RosterValidationResult {
 const TIERS: readonly CardTier[] = ['钻', '金', '银', '铜'];
 const CORE_ROLES: readonly AgentRole[] = ['duelist', 'controller', 'initiator', 'sentinel'];
 
+/**
+ * Exact bipartite matching between players and the 4 core roles.
+ * Ensures each covered role can be played simultaneously by a distinct player
+ * (instead of naive union of all agent pools where 1 flex player counts for 3 roles).
+ */
+export function computeBipartiteRoleCoverage(players: readonly PlayerCard[]): {
+  coveredRoles: AgentRole[];
+  missingRoles: AgentRole[];
+} {
+  const playerRoles = players.map((p) => new Set(p.agents.map((a) => getAgentRole(a))));
+  // Augmenting-path maximum matching from CORE_ROLES (size 4) -> players (size <= 5)
+  const roleToPlayer = new Map<AgentRole, number>();
+  const playerToRole = new Map<number, AgentRole>();
+
+  const tryMatch = (role: AgentRole, visitedPlayers: Set<number>): boolean => {
+    for (let i = 0; i < playerRoles.length; i++) {
+      if (visitedPlayers.has(i) || !playerRoles[i]!.has(role)) continue;
+      visitedPlayers.add(i);
+      const prevRole = playerToRole.get(i);
+      if (prevRole === undefined || tryMatch(prevRole, visitedPlayers)) {
+        playerToRole.set(i, role);
+        roleToPlayer.set(role, i);
+        return true;
+      }
+    }
+    return false;
+  };
+
+  for (const role of CORE_ROLES) {
+    tryMatch(role, new Set<number>());
+  }
+
+  const coveredRoles = CORE_ROLES.filter((r) => roleToPlayer.has(r));
+  const missingRoles = CORE_ROLES.filter((r) => !roleToPlayer.has(r));
+  return { coveredRoles, missingRoles };
+}
+
 function drawSingleCard(
   pool: readonly PlayerCard[],
   usedCardIds: Set<string>,
@@ -95,9 +132,11 @@ export function generateGlobalMixPack(
     const wantImport = mustPickCn ? false : rng.next() < GLOBAL_PACK_WEIGHTS.IMPORT;
 
     let candidatePool = catalog.allCards;
-    if (mustPickNewPlayer) {
+    if (mustPickCn || mustPickNewPlayer) {
       const seenPlayers = new Set(cards.map((c) => c.playerId));
-      const fresh = candidatePool.filter((c) => !seenPlayers.has(c.playerId));
+      const fresh = candidatePool.filter(
+        (c) => !seenPlayers.has(c.playerId) && (!mustPickCn || !isImportRegion(c.region))
+      );
       if (fresh.length) candidatePool = fresh;
     }
 
@@ -156,12 +195,7 @@ export function validateRoster(players: readonly PlayerCard[]): RosterValidation
     errors.push(`2027 赛制外援上限为 ${MAX_IMPORTS} 名（当前已选 ${importCount} 名海外选手）`);
   }
 
-  const roleSet = new Set<AgentRole>();
-  for (const p of players) {
-    for (const a of p.agents) roleSet.add(getAgentRole(a));
-  }
-  const coveredRoles = CORE_ROLES.filter((r) => roleSet.has(r));
-  const missingRoles = CORE_ROLES.filter((r) => !roleSet.has(r));
+  const { coveredRoles, missingRoles } = computeBipartiteRoleCoverage(players);
 
   let sameTeamPairs = 0;
   for (let i = 0; i < players.length; i++) {
@@ -185,31 +219,58 @@ export function validateRoster(players: readonly PlayerCard[]): RosterValidation
 /**
  * Picks the strongest legal 5-man lineup (respecting <= 2 imports and unique playerId)
  * from a 10-card pack or combined transfer pool for the "一键推荐首发" action.
+ * Uses bipartite role matching and bounds candidate pool size for fast search on large pools.
  */
 export function recommendBestLineup(candidates: readonly PlayerCard[]): PlayerCard[] {
-  const n = candidates.length;
-  if (n < ROSTER_SIZE) return candidates.slice();
+  if (candidates.length < ROSTER_SIZE) return candidates.slice();
 
-  // Deduplicate by playerId keeping highest rating version first if huge pool
+  const cardPower = (p: PlayerCard) =>
+    0.42 * p.AIM + 0.30 * p.SYN + 0.28 * p.SEN + (p.tier === '钻' ? 3 : p.tier === '金' ? 1.5 : 0);
+
+  // 1) Deduplicate by playerId keeping strongest card version per real player
+  const bestByPlayer = new Map<string, PlayerCard>();
+  for (const c of candidates) {
+    const prev = bestByPlayer.get(c.playerId);
+    if (!prev || cardPower(c) > cardPower(prev)) {
+      bestByPlayer.set(c.playerId, c);
+    }
+  }
+  let pool = [...bestByPlayer.values()].sort((a, b) => cardPower(b) - cardPower(a));
+
+  // 2) Bound search space for large transfer pools (<= 18 curated top candidates across CN/Import & all 4 roles)
+  if (pool.length > 18) {
+    const keep = new Set<PlayerCard>();
+    const cnTop = pool.filter((c) => !isImportRegion(c.region)).slice(0, 10);
+    const impTop = pool.filter((c) => isImportRegion(c.region)).slice(0, 6);
+    for (const c of cnTop) keep.add(c);
+    for (const c of impTop) keep.add(c);
+    for (const role of CORE_ROLES) {
+      const roleTopCn = pool.filter((c) => !isImportRegion(c.region) && c.agents.some((a) => getAgentRole(a) === role)).slice(0, 2);
+      for (const c of roleTopCn) keep.add(c);
+    }
+    pool = [...keep].sort((a, b) => cardPower(b) - cardPower(a)).slice(0, 18);
+  }
+
+  const n = pool.length;
+  if (n < ROSTER_SIZE) return pool.slice();
+
   let bestScore = -Infinity;
   let bestSquad: PlayerCard[] = [];
   const picked: PlayerCard[] = [];
-  const usedPlayers = new Set<string>();
 
   const search = (start: number, importCount: number) => {
     if (picked.length === ROSTER_SIZE) {
-      const roleSet = new Set<AgentRole>();
       let statSum = 0;
       let pairBonus = 0;
       for (let i = 0; i < picked.length; i++) {
         const p = picked[i]!;
-        statSum += 0.42 * p.AIM + 0.30 * p.SYN + 0.28 * p.SEN + (p.tier === '钻' ? 3 : p.tier === '金' ? 1.5 : 0);
-        for (const a of p.agents) roleSet.add(getAgentRole(a));
+        statSum += cardPower(p);
         for (let j = i + 1; j < picked.length; j++) {
           if (p.team === picked[j]!.team) pairBonus += 1.2;
         }
       }
-      const score = statSum + roleSet.size * 5 + pairBonus;
+      const { coveredRoles } = computeBipartiteRoleCoverage(picked);
+      const score = statSum + coveredRoles.length * 5.5 + pairBonus;
       if (score > bestScore) {
         bestScore = score;
         bestSquad = picked.slice();
@@ -219,15 +280,12 @@ export function recommendBestLineup(candidates: readonly PlayerCard[]): PlayerCa
     if (n - start < ROSTER_SIZE - picked.length) return;
 
     for (let i = start; i < n; i++) {
-      const c = candidates[i]!;
+      const c = pool[i]!;
       const nextImports = importCount + (isImportRegion(c.region) ? 1 : 0);
       if (nextImports > MAX_IMPORTS) continue;
-      if (usedPlayers.has(c.playerId)) continue;
-      usedPlayers.add(c.playerId);
       picked.push(c);
       search(i + 1, nextImports);
       picked.pop();
-      usedPlayers.delete(c.playerId);
     }
   };
 

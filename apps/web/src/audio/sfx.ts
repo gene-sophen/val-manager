@@ -2,8 +2,10 @@ import type { CardTier } from '../types';
 
 const STORAGE_KEY = 'val_manager_sfx_muted';
 
-class SfxEngine {
+export class SfxEngine {
   private ctx: AudioContext | null = null;
+  private noiseBuffer: AudioBuffer | null = null;
+  private noiseBufferCtx: AudioContext | null = null;
   private muted: boolean = false;
   private listeners = new Set<(muted: boolean) => void>();
   private lastShotAt = 0;
@@ -66,6 +68,26 @@ class SfxEngine {
     return this.ctx;
   }
 
+  /**
+   * Allocates and caches a reusable noise AudioBuffer once per AudioContext
+   * to avoid per-shot heap allocations during intense gunfights.
+   */
+  getOrCreateNoiseBuffer(ctx: AudioContext): AudioBuffer {
+    if (this.noiseBuffer && this.noiseBufferCtx === ctx) {
+      return this.noiseBuffer;
+    }
+    const sampleRate = ctx.sampleRate;
+    const frameCount = Math.max(1, Math.floor(sampleRate * 0.08));
+    const buffer = ctx.createBuffer(1, frameCount, sampleRate);
+    const data = buffer.getChannelData(0);
+    for (let i = 0; i < frameCount; i++) {
+      data[i] = (Math.random() * 2 - 1) * Math.exp((-i / frameCount) * 4.5);
+    }
+    this.noiseBuffer = buffer;
+    this.noiseBufferCtx = ctx;
+    return buffer;
+  }
+
   private tone(
     freq: number,
     durationSec: number,
@@ -99,13 +121,7 @@ class SfxEngine {
   private noiseBurst(durationSec: number, filterHz: number, gain: number): void {
     const ctx = this.getContext();
     if (!ctx) return;
-    const sampleRate = ctx.sampleRate;
-    const frameCount = Math.max(1, Math.floor(sampleRate * durationSec));
-    const buffer = ctx.createBuffer(1, frameCount, sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < frameCount; i++) {
-      data[i] = (Math.random() * 2 - 1) * Math.exp((-i / frameCount) * 4.5);
-    }
+    const buffer = this.getOrCreateNoiseBuffer(ctx);
     const src = ctx.createBufferSource();
     src.buffer = buffer;
 
@@ -121,7 +137,7 @@ class SfxEngine {
     src.connect(filter);
     filter.connect(amp);
     amp.connect(ctx.destination);
-    src.start();
+    src.start(ctx.currentTime, 0, Math.min(durationSec, buffer.duration));
   }
 
   playUiTap(): void {
@@ -130,7 +146,6 @@ class SfxEngine {
 
   playCardFlip(tier: CardTier): void {
     if (tier === '钻') {
-      // Prismatic crystalline arpeggio
       this.tone(659.25, 0.18, { type: 'sine', gain: 0.085, delaySec: 0 });
       this.tone(880, 0.2, { type: 'sine', gain: 0.09, delaySec: 0.055 });
       this.tone(1318.5, 0.24, { type: 'triangle', gain: 0.08, delaySec: 0.11 });
@@ -138,7 +153,6 @@ class SfxEngine {
       return;
     }
     if (tier === '金') {
-      // Warm golden double chime
       this.tone(587.33, 0.14, { type: 'triangle', gain: 0.08, delaySec: 0 });
       this.tone(880, 0.22, { type: 'sine', gain: 0.085, delaySec: 0.065 });
       return;
@@ -147,24 +161,24 @@ class SfxEngine {
       this.tone(520, 0.055, { type: 'triangle', gain: 0.05, endFreq: 690 });
       return;
     }
-    // Bronze crisp quick flip
     this.tone(420, 0.045, { type: 'triangle', gain: 0.04, endFreq: 560 });
   }
 
-  playShot(): void {
+  playShot(playbackSpeed = 1): void {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (now - this.lastShotAt < 90) return;
+    const minIntervalMs = Math.max(24, Math.round(85 / Math.max(0.5, playbackSpeed)));
+    if (now - this.lastShotAt < minIntervalMs) return;
     this.lastShotAt = now;
     this.noiseBurst(0.038, 1650, 0.055);
     this.tone(155, 0.035, { type: 'sine', gain: 0.045, endFreq: 68 });
   }
 
-  playKill(headshot: boolean): void {
+  playKill(headshot: boolean, playbackSpeed = 1): void {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    if (now - this.lastKillAt < 75) return;
+    const minIntervalMs = Math.max(22, Math.round(70 / Math.max(0.5, playbackSpeed)));
+    if (now - this.lastKillAt < minIntervalMs) return;
     this.lastKillAt = now;
     if (headshot) {
-      // Crisp Valorant-style metallic headshot dink
       this.tone(2180, 0.09, { type: 'sine', gain: 0.09, endFreq: 1960 });
       this.tone(3240, 0.075, { type: 'triangle', gain: 0.055, delaySec: 0.012 });
     } else {

@@ -35,9 +35,10 @@ export const SIGNATURE_MAP_THRESHOLD = 75;
 
 function buildSteps(bestOf: 3 | 5): VetoStep[] {
   if (bestOf === 5) {
+    // Fair symmetric BO5 veto: 1 ban each (A ban, B ban), then alternating picks + sides + decider
     return [
       { actor: 'A', action: 'ban' },
-      { actor: 'A', action: 'ban' },
+      { actor: 'B', action: 'ban' },
       { actor: 'A', action: 'pick' },
       { actor: 'B', action: 'side' },
       { actor: 'B', action: 'pick' },
@@ -46,7 +47,7 @@ function buildSteps(bestOf: 3 | 5): VetoStep[] {
       { actor: 'B', action: 'side' },
       { actor: 'B', action: 'pick' },
       { actor: 'A', action: 'side' },
-      { actor: 'B', action: 'decider' },
+      { actor: 'A', action: 'decider' },
     ];
   }
   return [
@@ -128,9 +129,15 @@ export function chooseSmartAiMap(
       .sort((a, b) => (aiTeam.mapKnowledge[a] ?? 50) - (aiTeam.mapKnowledge[b] ?? 50) || a.localeCompare(b))[0]!;
   }
 
+  // Smart AI pick optimizes relative edge (aiMap - homeMap) to punish player weaknesses while valuing own strength
+  const pickScore = (m: MapId) => {
+    const aiVal = aiTeam.mapKnowledge[m] ?? 50;
+    const homeVal = homeTeam.mapKnowledge[m] ?? 50;
+    return (aiVal - homeVal) + aiVal * 0.25;
+  };
   return remaining
     .slice()
-    .sort((a, b) => (aiTeam.mapKnowledge[b] ?? 50) - (aiTeam.mapKnowledge[a] ?? 50) || a.localeCompare(b))[0]!;
+    .sort((a, b) => pickScore(b) - pickScore(a) || (aiTeam.mapKnowledge[b] ?? 50) - (aiTeam.mapKnowledge[a] ?? 50) || a.localeCompare(b))[0]!;
 }
 
 export function applyVetoDecision(

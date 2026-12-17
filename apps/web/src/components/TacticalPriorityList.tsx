@@ -54,16 +54,16 @@ export function TacticalPriorityList({ side, order, proficiencies, onChange }: T
             >
               <div className="row" style={{ gap: 5, flexWrap: 'nowrap' }}>
                 <strong style={{ fontSize: 13, whiteSpace: 'nowrap' }}>{name}</strong>
-                <span className={`badge ${rank === 0 ? 'badge-blue' : ''} num`} style={{ fontSize: 11, padding: '1px 5px' }}>
+                <span className={`badge ${rank === 0 ? 'badge-blue' : ''} num`} style={{ padding: '1px 6px' }}>
                   {WEIGHT_LABELS[rank]}
                 </span>
                 {prof !== null && (
-                  <span className={`badge ${prof >= 80 ? 'badge-green' : ''} num`} style={{ fontSize: 11, padding: '1px 5px' }}>
+                  <span className={`badge ${prof >= 80 ? 'badge-green' : ''} num`} style={{ padding: '1px 6px' }}>
                     {prof}{prof >= 80 ? '★' : ''}
                   </span>
                 )}
               </div>
-              {isOpen && <div style={{ fontSize: 11, color: 'var(--ink-secondary)', marginTop: 3 }}>{hint}</div>}
+              {isOpen && <div style={{ fontSize: 12, color: 'var(--ink-secondary)', marginTop: 3 }}>{hint}</div>}
             </button>
 
             <div className="row" style={{ gap: 4, flexWrap: 'nowrap' }}>
@@ -71,7 +71,7 @@ export function TacticalPriorityList({ side, order, proficiencies, onChange }: T
                 <button
                   type="button"
                   className="btn btn-sm"
-                  style={{ minHeight: 28, padding: '0 7px', fontSize: 11 }}
+                  style={{ minHeight: 30, padding: '0 8px', fontSize: 12 }}
                   onClick={() => move(rank, 0)}
                 >
                   置顶
@@ -80,7 +80,7 @@ export function TacticalPriorityList({ side, order, proficiencies, onChange }: T
               <button
                 type="button"
                 className="btn btn-sm"
-                style={{ minHeight: 28, padding: '0 7px' }}
+                style={{ minHeight: 30, padding: '0 8px' }}
                 disabled={rank === 0}
                 onClick={() => move(rank, rank - 1)}
                 aria-label="上移"
@@ -90,7 +90,7 @@ export function TacticalPriorityList({ side, order, proficiencies, onChange }: T
               <button
                 type="button"
                 className="btn btn-sm"
-                style={{ minHeight: 28, padding: '0 7px' }}
+                style={{ minHeight: 30, padding: '0 8px' }}
                 disabled={rank === 4}
                 onClick={() => move(rank, rank + 1)}
                 aria-label="下移"

@@ -1,6 +1,7 @@
-import { useState } from 'react';
-import { clubLogoUrl } from '../api';
+import { useEffect, useState } from 'react';
+import { applyImageFallback, CLUB_LOGO_FALLBACK_DATA_URI, clubLogoUrl } from '../api';
 import { sfx } from '../audio/sfx';
+import { BottomSheet } from '../components/BottomSheet';
 import {
   IconBrain,
   IconMap,
@@ -17,7 +18,7 @@ interface SeasonHubProps {
   season: SeasonView;
   busy: boolean;
   onPrepAction: (payload: Record<string, unknown>) => Promise<void>;
-  onResolveEvent: (optionId: string) => Promise<void>;
+  onResolveEvent: (optionId: string, stageIndex: number) => Promise<void>;
   onLaunchMatch: () => Promise<void>;
   onGoTransfer: () => void;
   onAbandonSeason: () => Promise<void>;
@@ -120,6 +121,7 @@ export function SeasonHub({
   const [hubTab, setHubTab] = useState<'prep' | 'schedule' | 'maps'>('prep');
   const [activePrepId, setActivePrepId] = useState<string | null>(null);
   const [eventSheetOpen, setEventSheetOpen] = useState<boolean>(false);
+  const [abandonSheetOpen, setAbandonSheetOpen] = useState<boolean>(false);
   const [pillarHelpKey, setPillarHelpKey] = useState<string | null>(null);
 
   const [targetPlayerId, setTargetPlayerId] = useState<string>(season.roster[0]?.playerId ?? '');
@@ -128,6 +130,19 @@ export function SeasonHub({
   const [targetMapId, setTargetMapId] = useState<MapId>(season.activeMaps[0] ?? 'ascent');
   const [targetSide, setTargetSide] = useState<Side>('attack');
   const [targetTacticIndex, setTargetTacticIndex] = useState<number>(0);
+
+  // Re-sync targetPlayerId & targetMapId whenever roster or activeMaps changes (e.g. after transfer/new stage)
+  useEffect(() => {
+    if (season.roster.length > 0 && !season.roster.some((p) => p.playerId === targetPlayerId)) {
+      setTargetPlayerId(season.roster[0]!.playerId);
+    }
+  }, [season.roster, targetPlayerId]);
+
+  useEffect(() => {
+    if (season.activeMaps.length > 0 && !season.activeMaps.includes(targetMapId)) {
+      setTargetMapId(season.activeMaps[0]!);
+    }
+  }, [season.activeMaps, targetMapId]);
 
   const pillars = season.fivePillars;
   const prep = season.stagePrep;
@@ -206,12 +221,34 @@ export function SeasonHub({
     );
   }
 
+  const totalStages = catalog.stages.length || 8;
+  const completedStagesCount = season.stageResults.length;
+  const progressPct = Math.min(100, Math.round(((season.stageIndex + 1) / totalStages) * 100));
+  const bestStageRank = season.stageResults.reduce<number | null>(
+    (best, r) => (r.qualified === false ? best : best === null ? r.rank : Math.min(best, r.rank)),
+    null
+  );
+
   const renderScheduleCard = () => (
-    <section className="card stack" style={{ gap: 8 }}>
+    <section className="card stack" style={{ gap: 10 }}>
       <div className="row-between">
-        <strong style={{ fontSize: 14 }}>2027 赛年赛程</strong>
-        <span className="badge badge-blue num">第 {season.stageIndex + 1}/8 站</span>
+        <strong style={{ fontSize: 14 }}>{season.year} 赛年赛程与积分</strong>
+        <span className="badge badge-blue num">第 {season.stageIndex + 1}/{totalStages} 站</span>
       </div>
+
+      {/* Visual Season Roadmap & Championship Points Summary */}
+      <div className="card-subtle stack" style={{ gap: 6, padding: '8px 10px' }}>
+        <div className="row-between num" style={{ fontSize: 12, fontWeight: 800 }}>
+          <span>冠军积分：<strong style={{ color: 'var(--blue)' }}>{season.championshipPoints}</strong> 分</span>
+          <span style={{ color: 'var(--ink-secondary)' }}>
+            已完赛 {completedStagesCount}/{totalStages} · 最佳 {bestStageRank !== null ? `第${bestStageRank}名` : '—'}
+          </span>
+        </div>
+        <div className="meter-track" style={{ height: 8 }} aria-label={`赛年进度 ${progressPct}%`}>
+          <div className="meter-fill" style={{ width: `${progressPct}%` }} />
+        </div>
+      </div>
+
       <div className="stack" style={{ gap: 5 }}>
         {catalog.stages.map((st) => {
           const res = season.stageResults.find((r) => r.stageIndex === st.index);
@@ -227,14 +264,29 @@ export function SeasonHub({
                 background: isCurrent ? 'var(--blue-soft)' : 'var(--bg-subtle)',
               }}
             >
-              <span style={{ fontWeight: isCurrent ? 900 : 700, fontSize: 13 }}>
-                {st.index + 1}. {st.name}
-              </span>
-              <span className="num" style={{ fontSize: 12, fontWeight: 800, color: isCurrent ? 'var(--blue)' : 'var(--ink-muted)' }}>
+              <div className="row" style={{ gap: 6, minWidth: 0 }}>
+                <span style={{ fontWeight: isCurrent ? 900 : 700, fontSize: 13 }}>
+                  {st.index + 1}. {st.name}
+                </span>
+                {st.isInternational && (
+                  <span className={`badge ${st.isMasters ? 'badge-amber' : 'badge-cyan'}`} style={{ padding: '0 6px' }}>
+                    {st.isMasters ? '大师赛' : '国际赛'}
+                  </span>
+                )}
+              </div>
+              <span
+                className="num"
+                style={{
+                  fontSize: 12,
+                  fontWeight: 800,
+                  color: res ? (res.rank <= 3 ? 'var(--green-lip)' : 'var(--ink-secondary)') : isCurrent ? 'var(--blue)' : 'var(--ink-muted)',
+                  flexShrink: 0,
+                }}
+              >
                 {res
                   ? res.qualified === false
                     ? '未晋级 (+1点)'
-                    : `第${res.rank}名 +${res.pointsGain}`
+                    : `第${res.rank}名 +${res.pointsGain}分`
                   : isCurrent
                     ? '进行中'
                     : '待赛'}
@@ -243,7 +295,13 @@ export function SeasonHub({
           );
         })}
       </div>
-      <button type="button" className="btn btn-danger-soft btn-sm" disabled={busy} onClick={onAbandonSeason}>
+
+      <button
+        type="button"
+        className="btn btn-danger-soft btn-sm"
+        disabled={busy}
+        onClick={() => setAbandonSheetOpen(true)}
+      >
         提前结束本赛年
       </button>
     </section>
@@ -285,13 +343,18 @@ export function SeasonHub({
         <section className="card stack" style={{ gap: 10 }}>
           <div className="row-between" style={{ gap: 8 }}>
             <div className="row" style={{ gap: 8, flexWrap: 'nowrap', minWidth: 0 }}>
-              <img src={clubLogoUrl(season.clubId)} alt={season.clubId} style={{ width: 38, height: 38, objectFit: 'contain', flexShrink: 0 }} />
+              <img
+                src={clubLogoUrl(season.clubId)}
+                alt={season.clubId}
+                style={{ width: 38, height: 38, objectFit: 'contain', flexShrink: 0 }}
+                onError={applyImageFallback(CLUB_LOGO_FALLBACK_DATA_URI)}
+              />
               <div style={{ minWidth: 0 }}>
                 <div style={{ fontSize: 16, fontWeight: 900, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                   {season.stage.name}
                 </div>
                 <div style={{ fontSize: 12, color: 'var(--ink-muted)', fontWeight: 700 }} className="num">
-                  第 {season.stageIndex + 1}/8 站 · 积分 {season.championshipPoints}
+                  第 {season.stageIndex + 1}/{totalStages} 站 · 积分 {season.championshipPoints}
                 </div>
               </div>
             </div>
@@ -317,6 +380,7 @@ export function SeasonHub({
                   key={key}
                   type="button"
                   className="pillar-mini-btn"
+                  aria-expanded={pillarHelpKey === key}
                   onClick={() => setPillarHelpKey((cur) => (cur === key ? null : key))}
                 >
                   <span>{label}</span>
@@ -335,7 +399,7 @@ export function SeasonHub({
               <button
                 type="button"
                 className="btn btn-sm"
-                style={{ minHeight: 26, padding: '0 8px' }}
+                style={{ minHeight: 30, padding: '0 8px' }}
                 onClick={() => setPillarHelpKey(null)}
               >
                 收起
@@ -352,7 +416,7 @@ export function SeasonHub({
               type="button"
               className="btn btn-primary btn-full"
               disabled={busy}
-              onClick={onLaunchMatch}
+              onClick={() => void onLaunchMatch()}
             >
               {season.currentMatch && season.currentMatch.status !== 'completed'
                 ? `继续系列赛 · vs ${season.currentMatch.away_club_id || '焦点战'}`
@@ -361,7 +425,7 @@ export function SeasonHub({
           )}
         </section>
 
-        {/* Mobile Segmented Sub-Tabs (eliminates 2000px vertical scroll!) */}
+        {/* Mobile Segmented Sub-Tabs */}
         <div className="segmented mobile-only-seg" style={{ width: '100%' }}>
           <button type="button" style={{ flex: 1 }} aria-pressed={hubTab === 'prep'} onClick={() => setHubTab('prep')}>
             备战养成 {prep && prep.pointsRemaining > 0 ? `(${prep.pointsRemaining})` : ''}
@@ -374,7 +438,7 @@ export function SeasonHub({
           </button>
         </div>
 
-        {/* TAB 1: Visual 3x3 Training Grid (always visible on desktop >= 920px even if mobile tab changed!) */}
+        {/* TAB 1: Visual 3x3 Training Grid */}
         {prep && (
           <section className={hubTab === 'prep' ? 'card stack' : 'card stack desktop-only-col'} style={{ gap: 10 }}>
             <div className="row-between">
@@ -385,7 +449,6 @@ export function SeasonHub({
               </span>
             </div>
 
-            {/* Compact Dynamic Event Alert Pill (Tap to open clean 2-choice sheet!) */}
             {!prep.eventChoiceId && (
               <button
                 type="button"
@@ -400,7 +463,6 @@ export function SeasonHub({
               </button>
             )}
 
-            {/* All 9 Training Actions Visible Simultaneously in 3×3 Visual Grid */}
             <div className="prep-grid-3">
               {catalog.stagePrepCatalog.map((item) => {
                 const vis = PREP_VISUAL_MAP[item.id] ?? {
@@ -454,19 +516,21 @@ export function SeasonHub({
       </div>
 
       {/* ==================== LAYER 2: TRAINING EXECUTION BOTTOM SHEET ==================== */}
-      {activePrepId && activeCatalogItem && activeVisual && (
-        <div className="sheet-backdrop" onClick={() => setActivePrepId(null)}>
-          <div className="sheet-panel stack" style={{ gap: 12 }} onClick={(e) => e.stopPropagation()}>
-            <div className="row-between">
-              <div className="row" style={{ gap: 8 }}>
-                <activeVisual.icon size={20} style={{ color: activeVisual.accentColor }} />
-                <strong style={{ fontSize: 17 }}>{activeCatalogItem.title}</strong>
-              </div>
-              <button type="button" className="btn btn-sm" onClick={() => setActivePrepId(null)}>
-                取消
-              </button>
+      <BottomSheet
+        open={Boolean(activePrepId && activeCatalogItem && activeVisual)}
+        onClose={() => setActivePrepId(null)}
+        titleSlot={
+          activeCatalogItem && activeVisual ? (
+            <div className="row" style={{ gap: 8 }}>
+              <activeVisual.icon size={20} style={{ color: activeVisual.accentColor }} />
+              <strong style={{ fontSize: 17 }}>{activeCatalogItem.title}</strong>
             </div>
-
+          ) : undefined
+        }
+        closeLabel="取消"
+      >
+        {activePrepId && activeCatalogItem && activeVisual && (
+          <>
             <div className="row" style={{ gap: 8 }}>
               <span className="badge badge-green" style={{ fontSize: 13, padding: '4px 10px' }}>
                 收益：{activeVisual.gainTag}
@@ -482,7 +546,7 @@ export function SeasonHub({
 
             {activePrepId === 'player_stat_focus' && (
               <div className="row">
-                <select className="input" style={{ flex: 1 }} value={targetPlayerId} onChange={(e) => setTargetPlayerId(e.target.value)}>
+                <select className="input" style={{ flex: 1, minWidth: 0 }} value={targetPlayerId} onChange={(e) => setTargetPlayerId(e.target.value)}>
                   {season.roster.map((p) => (
                     <option key={p.playerId} value={p.playerId}>
                       {p.name}（枪{p.AIM}/协{p.SYN}/意{p.SEN}）
@@ -499,7 +563,7 @@ export function SeasonHub({
 
             {activePrepId === 'player_agent_expand' && (
               <div className="row">
-                <select className="input" style={{ flex: 1 }} value={targetPlayerId} onChange={(e) => setTargetPlayerId(e.target.value)}>
+                <select className="input" style={{ flex: 1, minWidth: 0 }} value={targetPlayerId} onChange={(e) => setTargetPlayerId(e.target.value)}>
                   {season.roster.map((p) => (
                     <option key={p.playerId} value={p.playerId}>
                       {p.name}（{p.agents.slice(0, 2).join('/')}）
@@ -530,7 +594,7 @@ export function SeasonHub({
                   <option value="attack">进攻</option>
                   <option value="defense">防守</option>
                 </select>
-                <select className="input" style={{ flex: 1 }} value={targetTacticIndex} onChange={(e) => setTargetTacticIndex(Number(e.target.value))}>
+                <select className="input" style={{ flex: 1, minWidth: 0 }} value={targetTacticIndex} onChange={(e) => setTargetTacticIndex(Number(e.target.value))}>
                   {TACTIC_NAMES[targetSide].map((name, i) => (
                     <option key={name} value={i}>
                       {name}（当前 {Math.round(season.tacticalProfile[targetSide][i])}）
@@ -546,23 +610,22 @@ export function SeasonHub({
               </div>
             )}
 
-            <button type="button" className="btn btn-primary btn-full" disabled={busy} onClick={handleApplyPrep}>
+            <button type="button" className="btn btn-primary btn-full" disabled={busy} onClick={() => void handleApplyPrep()}>
               确认执行（消耗 1 点）
             </button>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </BottomSheet>
 
       {/* ==================== LAYER 2: DYNAMIC EVENT 2-CHOICE SHEET ==================== */}
-      {eventSheetOpen && prep && !prep.eventChoiceId && (
-        <div className="sheet-backdrop" onClick={() => setEventSheetOpen(false)}>
-          <div className="sheet-panel stack" style={{ gap: 12 }} onClick={(e) => e.stopPropagation()}>
-            <div className="row-between">
-              <strong style={{ fontSize: 17 }}>{prep.event.title}</strong>
-              <button type="button" className="btn btn-sm" onClick={() => setEventSheetOpen(false)}>
-                稍后
-              </button>
-            </div>
+      <BottomSheet
+        open={Boolean(eventSheetOpen && prep && !prep.eventChoiceId)}
+        onClose={() => setEventSheetOpen(false)}
+        title={prep?.event.title ?? '突发事件'}
+        closeLabel="稍后"
+      >
+        {prep && (
+          <>
             <p style={{ margin: 0, fontSize: 13, color: 'var(--ink-secondary)' }}>{prep.event.prompt}</p>
             <div className="stack" style={{ gap: 8 }}>
               {prep.event.options.map((opt) => (
@@ -573,7 +636,7 @@ export function SeasonHub({
                   style={{ flexDirection: 'column', alignItems: 'flex-start', padding: '10px 12px', textAlign: 'left', height: 'auto' }}
                   disabled={busy}
                   onClick={async () => {
-                    await onResolveEvent(opt.id);
+                    await onResolveEvent(opt.id, season.stageIndex);
                     sfx.playUiTap();
                     setEventSheetOpen(false);
                   }}
@@ -583,9 +646,50 @@ export function SeasonHub({
                 </button>
               ))}
             </div>
-          </div>
+          </>
+        )}
+      </BottomSheet>
+
+      {/* ==================== LAYER 2: ABANDON SEASON CONFIRMATION SHEET ==================== */}
+      <BottomSheet
+        open={abandonSheetOpen}
+        onClose={() => setAbandonSheetOpen(false)}
+        title={`确认提前结束 ${season.year} 赛年？`}
+        closeLabel="返回继续"
+      >
+        <div className="attribution-banner">
+          <strong>永久保留的生涯资产</strong>
+          <span>教练三维（战术/临场/声望）、选手图鉴解锁记录、选手熟识度与历史荣誉将完整保留至下个赛年。</span>
         </div>
-      )}
+        <div className="attribution-banner amber">
+          <strong>即将终止的当季进度</strong>
+          <span>
+            {season.clubId} 本赛年剩余赛程（当前第 {season.stageIndex + 1}/{totalStages} 站）、当季 5 人首发及单年特训加成将归档结束，不可恢复。
+          </span>
+        </div>
+        <div className="row" style={{ gap: 8 }}>
+          <button
+            type="button"
+            className="btn"
+            style={{ flex: 1 }}
+            onClick={() => setAbandonSheetOpen(false)}
+          >
+            我再想想
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger-soft"
+            style={{ flex: 1 }}
+            disabled={busy}
+            onClick={async () => {
+              setAbandonSheetOpen(false);
+              await onAbandonSeason();
+            }}
+          >
+            确认归档并重开
+          </button>
+        </div>
+      </BottomSheet>
     </div>
   );
 }

@@ -26,10 +26,15 @@ export interface SpatialUnitModifiers {
   ambushLocked: boolean;
   halveClutchPenalty: boolean;
   antiRushFlip: boolean;
-  shatterEnemySyn: boolean;
   rushForceWin: boolean;
   triggeredTraits: string[];
   triggeredMoment: string | null;
+}
+
+export interface NextMatchPlayerBuff {
+  aimBonus?: number;
+  synBonus?: number;
+  senBonus?: number;
 }
 
 export interface RoundEffectContext {
@@ -49,11 +54,16 @@ export interface RoundEffectContext {
   mapKnowledge: number;
   team: TeamStats;
   coach: CoachStats;
+  /** Optional team-wide live buffs (e.g. Spring rally, Dambi rush, brawk counter, preference read penalty) */
+  teamAimBonus?: number;
+  teamSynBonus?: number;
+  teamSenBonus?: number;
 }
 
 export interface UnitLiveEffectState {
   card: PlayerCard;
   seasonalBuff?: SeasonalPlayerBuff;
+  nextMatchBuff?: NextMatchPlayerBuff;
   traitRule: GoldTraitRule | null;
   momentRule: DiamondMomentRule | null;
   momentUsed: boolean;
@@ -67,12 +77,14 @@ export interface UnitLiveEffectState {
 
 export function initUnitEffectState(
   card: PlayerCard,
-  seasonalBuff?: SeasonalPlayerBuff
+  seasonalBuff?: SeasonalPlayerBuff,
+  nextMatchBuff?: NextMatchPlayerBuff
 ): UnitLiveEffectState {
   const resolved = resolveCardEffect(card);
   return {
     card,
     seasonalBuff,
+    nextMatchBuff,
     traitRule: resolved?.traitRule ?? null,
     momentRule: resolved?.momentRule ?? null,
     momentUsed: false,
@@ -93,14 +105,15 @@ export function initUnitEffectState(
 export function computeCalibratedUnitBase(
   card: PlayerCard,
   seasonalBuff: SeasonalPlayerBuff | undefined,
-  ctx: RoundEffectContext
+  ctx: RoundEffectContext,
+  nextMatchBuff?: NextMatchPlayerBuff
 ): { aim: number; syn: number; sen: number } {
   const sp = FIVE_PILLAR_CONFIG.spatial;
   const anchor = FIVE_PILLAR_CONFIG.playerAnchor;
 
-  const rawAim = clamp(card.AIM + (seasonalBuff?.aimBonus ?? 0));
-  const rawSyn = clamp(card.SYN + (seasonalBuff?.synBonus ?? 0));
-  const rawSen = clamp(card.SEN + (seasonalBuff?.senBonus ?? 0));
+  const rawAim = clamp(card.AIM + (seasonalBuff?.aimBonus ?? 0) + (nextMatchBuff?.aimBonus ?? 0));
+  const rawSyn = clamp(card.SYN + (seasonalBuff?.synBonus ?? 0) + (nextMatchBuff?.synBonus ?? 0));
+  const rawSen = clamp(card.SEN + (seasonalBuff?.senBonus ?? 0) + (nextMatchBuff?.senBonus ?? 0));
 
   // Gentle compression around 70 so 5-pillar balance holds without modifying authored card numbers
   const baseAim = anchor + (rawAim - anchor) * sp.playerSlope;
@@ -116,7 +129,8 @@ export function computeCalibratedUnitBase(
       (ctx.team.状态 - 50) * sp.formAimCoef +
       ctx.agentFitDelta * 0.45 +
       (effMatchup > 0 ? effMatchup * 0.85 : effMatchup * 0.55) +
-      burst * 0.4
+      burst * 0.4 +
+      (ctx.teamAimBonus ?? 0)
   );
 
   const syn = clamp(
@@ -127,7 +141,8 @@ export function computeCalibratedUnitBase(
       (ctx.tacticProficiency - 50) * sp.tacticProfSynCoef +
       effMatchup * sp.tacticMatchupSynCoef +
       ctx.agentFitDelta * 0.55 +
-      burst
+      burst +
+      (ctx.teamSynBonus ?? 0)
   );
 
   const sen = clamp(
@@ -135,7 +150,8 @@ export function computeCalibratedUnitBase(
       (ctx.mapKnowledge - 50) * sp.mapSenCoef +
       (ctx.coach.战术 - 50) * sp.coachTacticsSenCoef +
       effMatchup * sp.tacticMatchupSenCoef +
-      burst * 0.65
+      burst * 0.65 +
+      (ctx.teamSenBonus ?? 0)
   );
 
   return { aim, syn, sen };
@@ -218,7 +234,7 @@ export function evaluateUnitLiveModifiers(
   ctx: RoundEffectContext,
   snap: LiveConditionSnapshot
 ): SpatialUnitModifiers {
-  const base = computeCalibratedUnitBase(unitState.card, unitState.seasonalBuff, ctx);
+  const base = computeCalibratedUnitBase(unitState.card, unitState.seasonalBuff, ctx, unitState.nextMatchBuff);
   const out: SpatialUnitModifiers = {
     aim: base.aim,
     syn: base.syn,
@@ -233,7 +249,6 @@ export function evaluateUnitLiveModifiers(
     ambushLocked: false,
     halveClutchPenalty: false,
     antiRushFlip: false,
-    shatterEnemySyn: false,
     rushForceWin: false,
     triggeredTraits: [],
     triggeredMoment: null,
@@ -266,26 +281,31 @@ export function evaluateUnitLiveModifiers(
 
   const activeThisRound = unitState.momentUsed && unitState.momentRound === ctx.roundNumber;
 
-  // Persistent multi-round diamond effects
+  // Persistent multi-round diamond effects (applied once, never double-buffed on trigger round)
   if (m.kind === 'kill-ramp' && unitState.momentUsed) {
     const bonus = Math.min(m.cap ?? 10, unitState.killRampStacks * (m.aimPerKill ?? 2.5));
     out.aim = clamp(out.aim + bonus);
   }
   if (m.kind === 'giant-killer' && unitState.momentUsed && ctx.roundNumber <= unitState.giantKillerUntilRound) {
     if (m.buff?.aim) out.aim = clamp(out.aim + m.buff.aim);
+    if (m.buff?.syn) out.syn = clamp(out.syn + m.buff.syn);
+    if (m.buff?.sen) out.sen = clamp(out.sen + m.buff.sen);
   }
   if (m.kind === 'rally' && unitState.rallyActive) {
     if (ctx.scoreGap >= 0) {
       unitState.rallyActive = false;
     } else {
-      if (m.buff?.aim) out.aim = clamp(out.aim + m.buff.aim);
-      if (m.buff?.syn) out.syn = clamp(out.syn + m.buff.syn);
+      // Rally buff is applied at team-level via ctx.teamAimBonus / ctx.teamSynBonus when active;
+      // fallback personally only if team bonus wasn't already injected.
+      if (!ctx.teamAimBonus && m.buff?.aim) out.aim = clamp(out.aim + m.buff.aim);
+      if (!ctx.teamSynBonus && m.buff?.syn) out.syn = clamp(out.syn + m.buff.syn);
     }
   }
 
   if (!activeThisRound) return out;
 
-  if (m.buff) {
+  // Apply single-round m.buff for non-persistent kinds (giant-killer & rally already handled above)
+  if (m.buff && m.kind !== 'giant-killer' && m.kind !== 'rally') {
     if (m.buff.aim) out.aim = clamp(out.aim + m.buff.aim);
     if (m.buff.syn) out.syn = clamp(out.syn + m.buff.syn);
     if (m.buff.sen) out.sen = clamp(out.sen + m.buff.sen);
@@ -313,10 +333,6 @@ export function evaluateUnitLiveModifiers(
     case 'rush-double-entry':
       out.doubleEntryRoll = true;
       break;
-    case 'loss-reset-counter':
-      out.syn = clamp(out.syn + 6);
-      out.sen = clamp(out.sen + 6);
-      break;
     case 'ambush-lock':
       out.ambushLocked = true;
       break;
@@ -340,9 +356,6 @@ export function evaluateUnitLiveModifiers(
     case 'clutch-halve-penalty':
       out.halveClutchPenalty = true;
       out.sen = clamp(out.sen * (m.senMultiplier ?? 1.2));
-      break;
-    case 'rush-shatter-syn':
-      out.shatterEnemySyn = true;
       break;
     case 'flex-shift':
       if (ctx.ownSide === 'attack') out.aim = clamp(out.aim + 5);

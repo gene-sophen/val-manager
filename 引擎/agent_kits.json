@@ -167,5 +167,11 @@
     {"key": "q", "name": "脉冲闪",  "archetype": "flash", "charges": 2, "cost": 200, "params": {}},
     {"key": "e", "name": "共振震荡", "archetype": "stun",  "charges": 1, "cost": 200, "params": {}},
     {"key": "x", "name": "全域核视", "archetype": "ult_recon", "charges": 1, "cost": 0, "params": {"deep": true, "power": 2}}
+  ]},
+  "芮娜":   { "role": "决斗", "skills": [
+    {"key": "c", "name": "睨视",    "archetype": "flash", "charges": 2, "cost": 250, "params": {"throughWall": true}},
+    {"key": "q", "name": "吞噬",    "archetype": "heal",  "charges": 1, "cost": 200, "params": {"ticks": 8, "resist": 0.08, "mentality": 0.15}},
+    {"key": "e", "name": "逐散",    "archetype": "dash",  "charges": 1, "cost": 200, "params": {"ticks": 3, "dodge": 0.25}},
+    {"key": "x", "name": "女皇旨意", "archetype": "ult_aimbuff", "charges": 1, "cost": 0, "params": {"ticks": 12, "mult": 1.2}}
   ]}
 }
