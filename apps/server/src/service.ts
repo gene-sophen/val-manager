@@ -3,25 +3,33 @@ import {
   ALL_AGENTS,
   clamp,
   CN_CLUBS,
-  createRng,
   loadGlobalCatalog,
   MAP_IDS,
   MAPS_META,
+  PACK_MAX_SWAPS,
   RULES_VERSION,
   type AwayTeamRef,
   type AwayTeamType,
   type DecisionAttribution,
   type DynamicEventDef,
   type EconomyDirective,
+  type GrandFinalOpportunity,
+  type LeagueStandingEntry,
   type MapId,
   type MatchReviewSummary,
+  type OpponentScoutingPreview,
+  type PlayerBoxScore,
   type PlayerCard,
+  type PlayerMomentumTag,
   type Region,
   type RoundFrame,
+  type ScoutFocus,
   type SeasonalPlayerBuff,
   type Side,
+  type StageBracketSummary,
   type StagePrepActionId,
   type StagePrepRequest,
+  type StageSettlementSummary,
   type TacticalPriorities,
   type TacticalProfile,
   type TeamRosterInput,
@@ -35,7 +43,10 @@ import {
   archiveAbandonedSeason,
   buildAiTeamRoster,
   buildCnLeagueRosterList,
+  buildCnLeagueStandings,
   buildMapReview,
+  buildOpponentScouting,
+  buildStageBracketSummary,
   computeEffectiveMapKnowledge,
   createMapVeto,
   drawActiveSevenMapPool,
@@ -45,6 +56,7 @@ import {
   evaluateVeteranReunion,
   finalizeVetoMaps,
   generateGlobalMixPack,
+  generateScoutMiniPack,
   generateStarterThreePacks,
   getClubDefaultPriorities,
   getClubStartingProfile,
@@ -52,18 +64,23 @@ import {
   getPrestigeScoutingPerks,
   getStagePrepBudget,
   importLegacyV026Backup,
+  INTERNATIONAL_CLUBS,
   recommendAgents,
   rotateMapPool,
   SEASON_2027_STAGES,
   selectFeaturedMatch,
   settleMapProgression,
   settleStagePrestige,
+  simulateOtherSemifinal,
   STAGE_PREP_CATALOG,
   summarizeTeamFivePillars,
   validateRoster,
   type CareerProfile,
   type GeneratedPack,
+  type PendingScoutPack,
   type MapVetoState,
+  type PlayerStageResultInput,
+  type StageDefinition,
   type VetoMatchMap,
 } from '@val-manager/game-core';
 import { HttpError } from './auth.ts';
@@ -109,6 +126,7 @@ const VALID_REGIONS = new Set<string>(['CN', 'AMER', 'EMEA', 'PAC']);
 const VALID_AWAY_TYPES = new Set<string>(['ai_club', 'player_roster_snapshot', 'custom_sandbox']);
 const VALID_ECONOMY_DIRECTIVES = new Set<string>(['normal', 'force', 'save']);
 const VALID_STATS = new Set<string>(['AIM', 'SYN', 'SEN']);
+const VALID_SCOUT_FOCUS = new Set<string>(['any', 'duelist', 'controller', 'initiator', 'sentinel', 'import']);
 const FORBIDDEN_KEYS = new Set<string>(['__proto__', 'constructor', 'prototype']);
 
 const LEGACY_IMPORT_LEDGER_MARKER = 'legacy:v026_imported';
@@ -381,6 +399,8 @@ export class CampaignService {
         return {
           ...c,
           styleTag: prof.styleTag,
+          boardGoal: prof.boardGoal,
+          rivals: prof.rivals,
           initialTeam: prof.team,
           initialCoach: prof.coach,
           strongMaps: prof.strongMaps,
@@ -694,13 +714,19 @@ export class CampaignService {
           career.coach = { ...clubProfile.coach };
           for (const m of MAP_IDS) {
             const target = clubProfile.mapKnowledge[m];
-            const coachSeed = clamp(Math.round(50 + 0.5 * (target - 50)), 25, 85);
+            const coachSeed = clamp(Math.round(50 + 0.65 * (target - 50)), 22, 88);
             career.mapCoach[m] = coachSeed;
-            initialMapLineup[m] = clamp(Math.round((target - 0.6 * coachSeed) / 0.4), 20, 95);
+            initialMapLineup[m] = clamp(Math.round((target - 0.6 * coachSeed) / 0.4), 15, 96);
           }
         } else {
+          // Preserve full 24-84 club map contrast in Season 2+ while honoring 35% of coach cross-year mastery
           for (const m of MAP_IDS) {
-            initialMapLineup[m] = clubProfile.mapKnowledge[m];
+            const target = clubProfile.mapKnowledge[m];
+            const coachCarry = Math.round(((career.mapCoach[m] ?? 50) - 50) * 0.35);
+            const blendedTarget = clamp(target + coachCarry, 18, 92);
+            const coachSeed = clamp(Math.round(50 + 0.65 * (blendedTarget - 50)), 22, 88);
+            career.mapCoach[m] = coachSeed;
+            initialMapLineup[m] = clamp(Math.round((blendedTarget - 0.6 * coachSeed) / 0.4), 15, 96);
           }
         }
 
@@ -814,12 +840,13 @@ export class CampaignService {
       }
 
       const career = this.loadCareer(userId);
+      const clubProfile = getClubStartingProfile(season.club_id);
       const reunion = evaluateVeteranReunion(cards, career.familiarity);
-      const baseBond = clamp(25 + validation.sameTeamPairs * 4 + reunion.bondBonus);
+      // Preserve club starting Team DNA (羁绊/状态/熟练) + same-team chemistry & veteran reunion bonuses!
       const teamStats: TeamStats = {
-        羁绊: baseBond,
-        状态: 50,
-        熟练: clamp(42 + 0.22 * career.coach.战术),
+        羁绊: clamp(clubProfile.team.羁绊 + validation.sameTeamPairs * 5 + reunion.bondBonus),
+        状态: clamp(clubProfile.team.状态),
+        熟练: clamp(Math.round(clubProfile.team.熟练 + Math.max(0, (career.coach.战术 - clubProfile.coach.战术) * 0.25)), 25, 92),
       };
       const iglId =
         input.iglPlayerId && cards.some((c) => c.playerId === input.iglPlayerId)
@@ -1048,6 +1075,201 @@ export class CampaignService {
     };
   }
 
+  private isMatchSandbox(match: DbMatch): boolean {
+    if (match.away_team_type === 'custom_sandbox') return true;
+    try {
+      const live = JSON.parse(match.live_map_state_json) as Partial<LiveMapState>;
+      return Boolean(live.sandbox);
+    } catch {
+      return false;
+    }
+  }
+
+  private getStageMatches(seasonId: string, stageIndex: number): DbMatch[] {
+    return this.db.sqlite
+      .prepare('SELECT * FROM matches WHERE season_id = ? AND stage_index = ? ORDER BY created_at ASC')
+      .all(seasonId, stageIndex) as unknown as DbMatch[];
+  }
+
+  private resolveClubDisplayName(clubId: string): string {
+    const upper = clubId.toUpperCase();
+    const cn = CN_CLUBS.find((c) => c.id.toUpperCase() === upper);
+    if (cn) return cn.name;
+    const intl = INTERNATIONAL_CLUBS.find((c) => c.id.toUpperCase() === upper);
+    if (intl) return intl.name;
+    return clubId;
+  }
+
+  private selectStageSemifinalOpponent(
+    season: DbSeason,
+    home: TeamRosterInput,
+    stage: StageDefinition,
+    isGrandFinal = false
+  ) {
+    const excludePlayerIds = new Set(home.players.map((p) => p.playerId));
+    const stageSeed = `${season.seed}:s${stage.index}`;
+
+    const candidates = stage.isInternational
+      ? INTERNATIONAL_CLUBS.map((club, idx) => ({
+          matchId: `intl-${club.id}`,
+          roundLabel: isGrandFinal ? `${stage.name} · 总决赛 BO5` : `${stage.name} · 半决赛 BO3`,
+          opponent: {
+            awayTeamType: 'ai_club' as const,
+            clubId: club.id,
+            rosterSnapshot: buildAiTeamRoster(stageSeed, club.id, club.region, excludePlayerIds),
+          },
+          isElimination: idx % 2 === 1,
+          isQualificationDecider: idx < 3,
+          isGrandFinal,
+        }))
+      : buildCnLeagueRosterList(stageSeed, season.club_id, excludePlayerIds)
+          .slice(0, 5)
+          .map((opp, idx) => ({
+            matchId: `cn-${opp.id}`,
+            roundLabel: isGrandFinal ? `${stage.name} · 总决赛 BO5` : `${stage.name} · 半决赛 BO3`,
+            opponent: {
+              awayTeamType: 'ai_club' as const,
+              clubId: opp.id,
+              rosterSnapshot: opp,
+            },
+            isElimination: idx === 1 || idx === 3,
+            isQualificationDecider: idx === 0 || idx === 2,
+            isGrandFinal,
+          }));
+
+    return selectFeaturedMatch(home, candidates);
+  }
+
+  private resolvePendingGrandFinal(
+    season: DbSeason,
+    excludePlayerIds: ReadonlySet<string>
+  ): { opportunity: GrandFinalOpportunity; semiMatch: DbMatch } | null {
+    if (season.status !== 'active') return null;
+    const stage = SEASON_2027_STAGES[season.stage_index] ?? SEASON_2027_STAGES[0]!;
+    const formalMatches = this.getStageMatches(season.id, season.stage_index).filter(
+      (m) => !this.isMatchSandbox(m)
+    );
+    if (formalMatches.some((m) => m.best_of === 5)) {
+      return null;
+    }
+    const semiMatch = formalMatches.find(
+      (m) => m.best_of === 3 && m.status === 'completed' && m.score_home_maps > m.score_away_maps
+    );
+    if (!semiMatch) return null;
+
+    const semiOppId =
+      semiMatch.away_club_id ?? (JSON.parse(semiMatch.away_roster_json) as TeamRosterInput).id;
+    const otherSemi = simulateOtherSemifinal(
+      season.seed,
+      stage.index,
+      stage.isInternational,
+      season.club_id,
+      semiOppId,
+      excludePlayerIds
+    );
+
+    return {
+      semiMatch,
+      opportunity: {
+        stageIndex: stage.index,
+        stageName: stage.name,
+        semifinalOpponent: semiOppId,
+        semifinalScoreHome: semiMatch.score_home_maps,
+        semifinalScoreAway: semiMatch.score_away_maps,
+        finalOpponentClubId: otherSemi.winnerClubId,
+        finalOpponentName: this.resolveClubDisplayName(otherSemi.winnerClubId),
+        finalOpponentRegion: otherSemi.winnerRegion,
+      },
+    };
+  }
+
+  private computePlayerMomentum(
+    season: DbSeason,
+    career: CareerProfile,
+    roster: PlayerCard[]
+  ): PlayerMomentumTag[] {
+    if (roster.length === 0) return [];
+
+    const latestCompleted = this.db.sqlite
+      .prepare(
+        "SELECT reviews_json FROM matches WHERE season_id = ? AND status = 'completed' ORDER BY updated_at DESC LIMIT 1"
+      )
+      .get(season.id) as { reviews_json: string } | undefined;
+
+    const reviews = latestCompleted ? (JSON.parse(latestCompleted.reviews_json) as MatchReviewSummary[]) : [];
+    const lastReviewWithStats = [...reviews].reverse().find((r) => Array.isArray(r.playerStats) && r.playerStats.length > 0) ?? null;
+
+    const homeBoxByPlayer = new Map<string, PlayerBoxScore>();
+    if (lastReviewWithStats?.playerStats) {
+      for (const stat of lastReviewWithStats.playerStats) {
+        if (stat.side === 'home') {
+          homeBoxByPlayer.set(stat.playerId, stat);
+        }
+      }
+    }
+    const mvpPlayerId =
+      lastReviewWithStats?.mvpSide === 'home' ? (lastReviewWithStats.mvpPlayerId ?? null) : null;
+
+    const seasonalBuffs = JSON.parse(season.seasonal_buffs_json) as Record<string, SeasonalPlayerBuff>;
+    const tags: PlayerMomentumTag[] = [];
+
+    for (const player of roster) {
+      const box = homeBoxByPlayer.get(player.playerId);
+      const isMvp = mvpPlayerId !== null && mvpPlayerId === player.playerId;
+      if (isMvp || (box && box.kills >= 18)) {
+        tags.push({
+          playerId: player.playerId,
+          label: '手感火热',
+          tone: 'hot',
+          detail: isMvp && box
+            ? `上场荣膺单图 MVP（${box.kills}/${box.deaths}/${box.assists}），枪感拉满`
+            : `上场轰下 ${box?.kills ?? 18} 杀，火力处于峰值`,
+        });
+        continue;
+      }
+
+      const fam = career.familiarity[player.playerId] ?? 0;
+      if (fam >= 25) {
+        tags.push({
+          playerId: player.playerId,
+          label: '老部下默契',
+          tone: 'reunion',
+          detail: `教练熟悉度 ${Math.round(fam)}，残局与战术执行响应极佳`,
+        });
+        continue;
+      }
+
+      const buff = seasonalBuffs[player.playerId];
+      if (
+        buff &&
+        (buff.trainedCount > 0 ||
+          buff.aimBonus > 0 ||
+          buff.synBonus > 0 ||
+          buff.senBonus > 0 ||
+          (Array.isArray(buff.extraAgents) && buff.extraAgents.length > 0))
+      ) {
+        tags.push({
+          playerId: player.playerId,
+          label: '特训提速',
+          tone: 'calm',
+          detail: '本赛季已完成专项特训，个人与体系适配度持续提升',
+        });
+        continue;
+      }
+
+      if (fam < 8 && (player.region !== 'CN' || season.stage_index > 0)) {
+        tags.push({
+          playerId: player.playerId,
+          label: '新援磨合',
+          tone: 'new',
+          detail: '初入体系尚在磨合期，上场积累熟悉度可解锁默契加成',
+        });
+      }
+    }
+
+    return tags;
+  }
+
   createStageMatch(
     userId: string,
     seasonId: string,
@@ -1072,46 +1294,30 @@ export class CampaignService {
         const home = this.buildHomeRosterInput(season, career);
         const stage = SEASON_2027_STAGES[season.stage_index] ?? SEASON_2027_STAGES[0]!;
         const activeMaps = JSON.parse(season.active_maps_json) as MapId[];
+        const excludePlayerIds = new Set(home.players.map((p) => p.playerId));
+        const pendingGf = validatedCustomAway ? null : this.resolvePendingGrandFinal(season, excludePlayerIds);
+        const isGrandFinal = Boolean(options.isGrandFinal || pendingGf);
 
         let awayRef: AwayTeamRef;
         if (validatedCustomAway) {
           awayRef = validatedCustomAway;
+        } else if (pendingGf) {
+          const gfOpp = pendingGf.opportunity;
+          awayRef = {
+            awayTeamType: 'ai_club',
+            clubId: gfOpp.finalOpponentClubId,
+            rosterSnapshot: buildAiTeamRoster(
+              `${season.seed}:s${stage.index}`,
+              gfOpp.finalOpponentClubId,
+              gfOpp.finalOpponentRegion,
+              excludePlayerIds
+            ),
+          };
         } else {
-          const league = buildCnLeagueRosterList(`${season.seed}:s${season.stage_index}`, season.club_id);
-          const candidates = stage.isInternational
-            ? ['FNC', 'PRX', 'G2', 'GEN', 'TH', 'NRG'].map((club, idx) => ({
-                matchId: `intl-${club}`,
-                roundLabel: options.isGrandFinal ? '总决赛' : `${stage.name} 晋级关键战`,
-                opponent: {
-                  awayTeamType: 'ai_club' as const,
-                  clubId: club,
-                  rosterSnapshot: buildAiTeamRoster(
-                    `${season.seed}:s${season.stage_index}`,
-                    club,
-                    idx < 2 ? 'EMEA' : idx < 4 ? 'PAC' : 'AMER'
-                  ),
-                },
-                isElimination: idx % 2 === 1,
-                isQualificationDecider: idx < 3,
-                isGrandFinal: Boolean(options.isGrandFinal),
-              }))
-            : league.slice(0, 5).map((opp, idx) => ({
-                matchId: `cn-${opp.id}`,
-                roundLabel: options.isGrandFinal ? '总决赛' : `${stage.name} 焦点战`,
-                opponent: {
-                  awayTeamType: 'ai_club' as const,
-                  clubId: opp.id,
-                  rosterSnapshot: opp,
-                },
-                isElimination: idx === 1 || idx === 3,
-                isQualificationDecider: idx === 0 || idx === 2,
-                isGrandFinal: Boolean(options.isGrandFinal),
-              }));
-
-          awayRef = selectFeaturedMatch(home, candidates).opponent;
+          awayRef = this.selectStageSemifinalOpponent(season, home, stage, isGrandFinal).opponent;
         }
 
-        const bestOf: 3 | 5 = options.isGrandFinal ? 5 : 3;
+        const bestOf: 3 | 5 = isGrandFinal ? 5 : 3;
         const vetoState = createMapVeto(activeMaps, bestOf, 'A');
         const id = `mat_${crypto.randomUUID()}`;
         const now = new Date().toISOString();
@@ -1523,6 +1729,8 @@ export class CampaignService {
 
       let mapSettlement: ReturnType<typeof settleMapProgression> = null;
       let mapReview: MatchReviewSummary | null = null;
+      let stageSettlement: StageSettlementSummary | null = null;
+      let grandFinalUnlocked: GrandFinalOpportunity | null = null;
       let seriesCompleted = false;
 
       this.db.transaction(() => {
@@ -1652,9 +1860,47 @@ export class CampaignService {
               .run(now, freshSeason.id, freshSeason.stage_index);
 
             if (!isSandbox) {
-              const updatedSeason = this.getOwnedSeason(userId, freshSeason.id);
-              const { career: updatedCareer, revision: updatedCareerRev } = this.loadCareerRow(userId);
-              this.settleStageAfterMatch(userId, updatedSeason, updatedCareer, updatedCareerRev, scoreHomeMaps > scoreAwayMaps, now);
+              const excludePlayerIds = new Set(home.players.map((p) => p.playerId));
+              const awayClubId = freshMatch.away_club_id ?? away.id;
+              const stage = SEASON_2027_STAGES[freshSeason.stage_index] ?? SEASON_2027_STAGES[0]!;
+
+              if (freshMatch.best_of === 3 && scoreHomeMaps > scoreAwayMaps) {
+                const otherSemi = simulateOtherSemifinal(
+                  freshSeason.seed,
+                  stage.index,
+                  stage.isInternational,
+                  freshSeason.club_id,
+                  awayClubId,
+                  excludePlayerIds
+                );
+                grandFinalUnlocked = {
+                  stageIndex: stage.index,
+                  stageName: stage.name,
+                  semifinalOpponent: awayClubId,
+                  semifinalScoreHome: scoreHomeMaps,
+                  semifinalScoreAway: scoreAwayMaps,
+                  finalOpponentClubId: otherSemi.winnerClubId,
+                  finalOpponentName: this.resolveClubDisplayName(otherSemi.winnerClubId),
+                  finalOpponentRegion: otherSemi.winnerRegion,
+                };
+              } else {
+                const updatedSeason = this.getOwnedSeason(userId, freshSeason.id);
+                const { career: updatedCareer, revision: updatedCareerRev } = this.loadCareerRow(userId);
+                stageSettlement = this.settleStageAfterMatch(
+                  userId,
+                  updatedSeason,
+                  updatedCareer,
+                  updatedCareerRev,
+                  {
+                    bestOf: freshMatch.best_of,
+                    seriesScoreHome: scoreHomeMaps,
+                    seriesScoreAway: scoreAwayMaps,
+                    awayClubId,
+                    excludePlayerIds,
+                    now,
+                  }
+                );
+              }
             }
           } else {
             nextMapIdx++;
@@ -1696,6 +1942,8 @@ export class CampaignService {
         workerElapsedMs: workerRes.elapsedMs ?? 0,
         mapSettlement,
         mapReview,
+        stageSettlement,
+        grandFinalUnlocked,
         seriesCompleted,
         match: this.getMatchView(userId, matchId),
       };
@@ -1707,69 +1955,198 @@ export class CampaignService {
     season: DbSeason,
     career: CareerProfile,
     careerRevision: number,
-    seriesWon: boolean,
-    now: string
-  ): void {
+    input: {
+      bestOf: number;
+      seriesScoreHome: number;
+      seriesScoreAway: number;
+      awayClubId: string;
+      excludePlayerIds: ReadonlySet<string>;
+      now: string;
+    }
+  ): StageSettlementSummary {
+    const { bestOf, seriesScoreHome, seriesScoreAway, awayClubId, excludePlayerIds, now } = input;
+    const seriesWon = seriesScoreHome > seriesScoreAway;
     const stage = SEASON_2027_STAGES[season.stage_index]!;
     const roster = JSON.parse(season.roster_json) as PlayerCard[];
     const stageResults = JSON.parse(season.stage_results_json) as Array<Record<string, unknown>>;
-    const rng = createRng(`${season.seed}:settle-stage:${stage.index}`);
 
-    const rank = seriesWon ? rng.int(1, 3) : rng.int(5, 10);
-    const pointsGain = rank === 1 ? 6 : rank === 2 ? 4 : rank === 3 ? 3 : seriesWon ? 2 : 0;
+    let rank: number;
+    let pointsGain: number;
+    if (bestOf === 5) {
+      if (seriesWon) {
+        rank = 1;
+        pointsGain = 6;
+      } else {
+        rank = 2;
+        pointsGain = 4;
+      }
+    } else {
+      if (seriesScoreHome === 1 && seriesScoreAway === 2) {
+        rank = 4;
+        pointsGain = 1;
+      } else {
+        rank = 6;
+        pointsGain = 0;
+      }
+    }
+
+    const formalMatches = this.getStageMatches(season.id, stage.index).filter(
+      (m) => !this.isMatchSandbox(m)
+    );
+    let bracket: StageBracketSummary;
+    let runnerUpClubId: string | null = null;
+    if (bestOf === 5) {
+      const semiMatch = formalMatches.find((m) => m.best_of === 3 && m.status === 'completed');
+      const semiOppId = semiMatch
+        ? (semiMatch.away_club_id ?? (JSON.parse(semiMatch.away_roster_json) as TeamRosterInput).id)
+        : awayClubId;
+      bracket = buildStageBracketSummary({
+        seed: season.seed,
+        stageIndex: stage.index,
+        playerClubId: season.club_id,
+        semiOpponentClubId: semiOppId,
+        semiScoreHome: semiMatch?.score_home_maps ?? 2,
+        semiScoreAway: semiMatch?.score_away_maps ?? 0,
+        finalOpponentClubId: awayClubId,
+        finalScoreHome: seriesScoreHome,
+        finalScoreAway: seriesScoreAway,
+        playerStatus: 'completed',
+        excludePlayerIds,
+      });
+      runnerUpClubId = seriesWon ? awayClubId : season.club_id;
+    } else {
+      bracket = buildStageBracketSummary({
+        seed: season.seed,
+        stageIndex: stage.index,
+        playerClubId: season.club_id,
+        semiOpponentClubId: awayClubId,
+        semiScoreHome: seriesScoreHome,
+        semiScoreAway: seriesScoreAway,
+        playerStatus: 'completed',
+        excludePlayerIds,
+      });
+      const finalNode = bracket.matches.find((m) => m.round === 'final');
+      if (finalNode?.winner) {
+        runnerUpClubId = finalNode.winner === finalNode.teamA ? finalNode.teamB : finalNode.teamA;
+      }
+    }
+    const championClubId = bracket.champion;
     const nextPoints = season.championship_points + pointsGain;
 
-    settleStagePrestige(career, {
-      ledgerId: `${season.id}:stage:${stage.index}`,
-      year: season.year,
-      stageIndex: stage.index,
-      stageName: stage.name,
-      rank,
-      totalTeams: 12,
-      participatingCardIds: roster.map((c) => c.cardId),
-    });
+    const prestigeDelta =
+      settleStagePrestige(career, {
+        ledgerId: `${season.id}:stage:${stage.index}`,
+        year: season.year,
+        stageIndex: stage.index,
+        stageName: stage.name,
+        rank,
+        totalTeams: 12,
+        participatingCardIds: roster.map((c) => c.cardId),
+      }) ?? 0;
+    const honorUnlocked = rank <= 3;
+
+    let nextStageIdx = season.stage_index + 1;
+    let nextStatus: DbSeason['status'] = season.status;
+    let missedMastersCatchup = 0;
+    let missedMastersSkipped: { stageName: string; catchupGranted: boolean } | null = null;
+    let transferUnlocked = false;
+    let transferRerollGranted = false;
+    let scoutUnlocked = false;
+    let activeMaps = JSON.parse(season.active_maps_json) as MapId[];
+    let reinforcePackJson: string | null = season.reinforce_pack_json;
+    let scoutPackJson: string | null = season.scout_pack_json ?? null;
+    let transferRerollsLeft = season.transfer_rerolls_left ?? 0;
+    let transferRerollCount = season.transfer_reroll_count ?? 0;
+    const rosterExcludeIds = new Set(roster.map((c) => c.playerId));
+
+    const nextStage = SEASON_2027_STAGES[nextStageIdx];
+    if (nextStage?.isMasters && rank > 3) {
+      missedMastersCatchup = 1;
+      missedMastersSkipped = { stageName: nextStage.name, catchupGranted: true };
+      if (nextStage.hasTransferAfter && nextStage.transferPackKind) {
+        const pack = generateGlobalMixPack(
+          `${season.seed}:transfer:${nextStage.index}`,
+          nextStage.transferPackKind,
+          nextStage.index,
+          { excludePlayerIds: rosterExcludeIds, stageIndex: nextStage.index }
+        );
+        for (const c of pack.cards) career.unlockedCardIds.push(c.cardId);
+        reinforcePackJson = JSON.stringify(pack);
+        transferUnlocked = true;
+        transferRerollsLeft = 0;
+        transferRerollCount = 0;
+      }
+      nextStageIdx++;
+    } else if (stage.hasTransferAfter && stage.transferPackKind) {
+      const pack = generateGlobalMixPack(
+        `${season.seed}:transfer:${stage.index}`,
+        stage.transferPackKind,
+        stage.index,
+        { excludePlayerIds: rosterExcludeIds, stageIndex: stage.index }
+      );
+      for (const c of pack.cards) career.unlockedCardIds.push(c.cardId);
+      reinforcePackJson = JSON.stringify(pack);
+      transferUnlocked = true;
+      transferRerollCount = 0;
+      if (rank <= 2) {
+        transferRerollsLeft = 1;
+        transferRerollGranted = true;
+      } else {
+        transferRerollsLeft = 0;
+      }
+    }
+
+    const seasonCompleted = nextStageIdx >= SEASON_2027_STAGES.length;
+    // Unlock post-stage Scout 3-pick-1 mini-pack on qualifying regular/kickoff checkpoints
+    // (never double-dip when a Masters Transfer Window already unlocked on the same settlement)
+    if (!seasonCompleted && !transferUnlocked && stage.hasScoutAfter) {
+      const pendingScout: PendingScoutPack = {
+        stageIndex: stage.index,
+        stageName: stage.name,
+        focus: null,
+        pack: null,
+      };
+      scoutPackJson = JSON.stringify(pendingScout);
+      scoutUnlocked = true;
+    }
+
+    let mapRotation: { added: MapId[]; removed: MapId[] } | null = null;
+    const landedStage = SEASON_2027_STAGES[nextStageIdx];
+    if (landedStage && landedStage.mapRotationCount > 0) {
+      const rot = rotateMapPool(`${season.seed}:s${landedStage.index}`, activeMaps, landedStage.mapRotationCount);
+      activeMaps = rot.nextPool;
+      if (rot.added.length > 0 || rot.removed.length > 0) {
+        mapRotation = { added: rot.added, removed: rot.removed };
+      }
+    }
 
     stageResults.push({
       stageIndex: stage.index,
       stageName: stage.name,
       wonFeatured: seriesWon,
+      seriesScoreHome,
+      seriesScoreAway,
       rank,
       pointsGain,
+      prestigeDelta,
+      honorUnlocked,
+      championClubId,
+      runnerUpClubId,
+      transferUnlocked,
+      scoutUnlocked,
+      mapRotation,
     });
 
-    let nextStageIdx = season.stage_index + 1;
-    let nextStatus: DbSeason['status'] = season.status;
-    let missedMastersCatchup = 0;
-    let activeMaps = JSON.parse(season.active_maps_json) as MapId[];
-    let reinforcePackJson: string | null = season.reinforce_pack_json;
-
-    const nextStage = SEASON_2027_STAGES[nextStageIdx];
-    if (nextStage?.isMasters && rank > 3) {
+    if (missedMastersSkipped && nextStage) {
       stageResults.push({
         stageIndex: nextStage.index,
         stageName: nextStage.name,
         qualified: false,
         catchupGranted: true,
       });
-      missedMastersCatchup = 1;
-      if (nextStage.hasTransferAfter && nextStage.transferPackKind) {
-        const pack = generateGlobalMixPack(`${season.seed}:transfer:${nextStage.index}`, nextStage.transferPackKind, nextStage.index);
-        for (const c of pack.cards) career.unlockedCardIds.push(c.cardId);
-        reinforcePackJson = JSON.stringify(pack);
-      }
-      nextStageIdx++;
-    } else if (stage.hasTransferAfter && stage.transferPackKind) {
-      const pack = generateGlobalMixPack(`${season.seed}:transfer:${stage.index}`, stage.transferPackKind, stage.index);
-      for (const c of pack.cards) career.unlockedCardIds.push(c.cardId);
-      reinforcePackJson = JSON.stringify(pack);
     }
 
-    const landedStage = SEASON_2027_STAGES[nextStageIdx];
-    if (landedStage && landedStage.mapRotationCount > 0) {
-      activeMaps = rotateMapPool(`${season.seed}:s${landedStage.index}`, activeMaps, landedStage.mapRotationCount).nextPool;
-    }
-
-    if (nextStageIdx >= SEASON_2027_STAGES.length) {
+    if (seasonCompleted) {
       nextStatus = 'completed';
       const ranks = stageResults.map((r) => Number(r.rank)).filter((n) => Number.isFinite(n) && n > 0);
       career.seasonHistory.push({
@@ -1788,6 +2165,7 @@ export class CampaignService {
       .prepare(
         `UPDATE seasons
          SET status = ?, stage_index = ?, active_maps_json = ?, reinforce_pack_json = ?,
+             scout_pack_json = ?, transfer_rerolls_left = ?, transfer_reroll_count = ?,
              championship_points = ?, stage_results_json = ?, missed_masters_catchup = ?,
              revision = revision + 1, updated_at = ?
          WHERE id = ? AND revision = ?`
@@ -1797,6 +2175,9 @@ export class CampaignService {
         Math.min(nextStageIdx, SEASON_2027_STAGES.length - 1),
         JSON.stringify(activeMaps),
         reinforcePackJson,
+        scoutPackJson,
+        transferRerollsLeft,
+        transferRerollCount,
         nextPoints,
         JSON.stringify(stageResults),
         missedMastersCatchup,
@@ -1810,6 +2191,210 @@ export class CampaignService {
       const refreshed = this.getOwnedSeason(userId, season.id);
       this.ensureStagePrep(refreshed, roster);
     }
+
+    return {
+      stageIndex: stage.index,
+      stageName: stage.name,
+      seriesWon,
+      seriesScoreHome,
+      seriesScoreAway,
+      rank,
+      pointsGain,
+      totalChampionshipPoints: nextPoints,
+      prestigeDelta,
+      honorUnlocked,
+      championClubId,
+      nextStageName: landedStage ? landedStage.name : null,
+      missedMastersSkipped,
+      transferUnlocked,
+      transferRerollGranted,
+      scoutUnlocked,
+      mapRotation,
+      seasonCompleted,
+    };
+  }
+
+  openScoutPack(userId: string, seasonId: string, focusRaw: string) {
+    const focus: ScoutFocus = VALID_SCOUT_FOCUS.has(focusRaw) ? (focusRaw as ScoutFocus) : 'any';
+    const txRes = this.db.transaction(() => {
+      const season = this.getOwnedSeason(userId, seasonId);
+      if (!season.scout_pack_json) {
+        throw new HttpError(409, 'NO_SCOUT_PACK', '当前没有待开启的球探试训包');
+      }
+      const pending = JSON.parse(season.scout_pack_json) as PendingScoutPack;
+      if (pending.pack) {
+        return { pack: pending.pack, alreadyOpened: true };
+      }
+
+      const { career, revision: careerRev } = this.loadCareerRow(userId);
+      const roster = JSON.parse(season.roster_json) as PlayerCard[];
+      const excludeIds = new Set(roster.map((c) => c.playerId));
+      const pack = generateScoutMiniPack(season.seed, pending.stageIndex, focus, excludeIds);
+
+      for (const c of pack.cards) career.unlockedCardIds.push(c.cardId);
+      const nextPending: PendingScoutPack = { ...pending, focus, pack };
+      const now = new Date().toISOString();
+
+      this.saveCareer(userId, career, careerRev);
+      const res = this.db.sqlite
+        .prepare('UPDATE seasons SET scout_pack_json = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ?')
+        .run(JSON.stringify(nextPending), now, season.id, season.revision);
+      assertChanges(res.changes, 'SEASON_CONFLICT', '球探包状态冲突，请重试');
+
+      return { pack, alreadyOpened: false };
+    });
+
+    return {
+      pack: txRes.pack,
+      season: this.getSeasonView(userId, seasonId),
+    };
+  }
+
+  resolveScoutPack(userId: string, seasonId: string, input: { cardIds?: string[]; skip?: boolean; iglPlayerId?: string }) {
+    const txRes = this.db.transaction(() => {
+      const season = this.getOwnedSeason(userId, seasonId);
+      if (!season.scout_pack_json) {
+        throw new HttpError(409, 'NO_SCOUT_PACK', '当前没有待处理的球探试训包');
+      }
+
+      const currentRoster = JSON.parse(season.roster_json) as PlayerCard[];
+      const pending = JSON.parse(season.scout_pack_json) as PendingScoutPack;
+      const now = new Date().toISOString();
+
+      if (input.skip || !input.cardIds?.length) {
+        const res = this.db.sqlite
+          .prepare('UPDATE seasons SET scout_pack_json = NULL, revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ?')
+          .run(now, season.id, season.revision);
+        assertChanges(res.changes, 'SEASON_CONFLICT', '球探包提交并发冲突，请重试');
+        return { retainedCount: 5, swappedCount: 0, validation: validateRoster(currentRoster) };
+      }
+
+      if (!pending.pack) {
+        throw new HttpError(409, 'SCOUT_NOT_OPENED', '请先撕开球探试训包后再签约');
+      }
+
+      const poolById = new Map<string, PlayerCard>([...currentRoster, ...pending.pack.cards].map((c) => [c.cardId, c]));
+      const nextRoster = input.cardIds.map((id) => poolById.get(id)).filter(Boolean) as PlayerCard[];
+      const validation = validateRoster(nextRoster);
+      if (!validation.valid) {
+        throw new HttpError(400, 'INVALID_SCOUT_ROSTER', validation.errors.join('；'));
+      }
+
+      const currentIds = new Set(currentRoster.map((c) => c.cardId));
+      const retainedCount = nextRoster.filter((c) => currentIds.has(c.cardId)).length;
+      const swappedCount = 5 - retainedCount;
+      const maxSwaps = pending.pack.maxSwaps ?? PACK_MAX_SWAPS.scout;
+      if (swappedCount > maxSwaps) {
+        throw new HttpError(400, 'SCOUT_SWAP_LIMIT', `球探试训包最多签换 ${maxSwaps} 名选手（当前更换了 ${swappedCount} 人）`);
+      }
+
+      const keepRatio = retainedCount / 5;
+      const teamStats = JSON.parse(season.team_stats_json) as TeamStats;
+      const mapLineup = JSON.parse(season.map_lineup_json) as Record<MapId, number>;
+      const tacticProfile = JSON.parse(season.tactical_profile_json) as TacticalProfile;
+
+      if (swappedCount > 0) {
+        teamStats.羁绊 = clamp(25 + (teamStats.羁绊 - 25) * keepRatio + validation.sameTeamPairs * 2);
+        teamStats.熟练 = clamp(45 + (teamStats.熟练 - 45) * keepRatio);
+        for (const m of MAP_IDS) {
+          mapLineup[m] = clamp(50 + ((mapLineup[m] ?? 50) - 50) * keepRatio);
+        }
+        tacticProfile.attack = tacticProfile.attack.map((v) => clamp(50 + (v - 50) * keepRatio)) as [number, number, number, number, number];
+        tacticProfile.defense = tacticProfile.defense.map((v) => clamp(50 + (v - 50) * keepRatio)) as [number, number, number, number, number];
+      }
+
+      const iglId =
+        input.iglPlayerId && nextRoster.some((c) => c.playerId === input.iglPlayerId)
+          ? input.iglPlayerId
+          : (nextRoster.find((c) => c.playerId === season.igl_player_id)?.playerId ?? nextRoster[0]!.playerId);
+
+      const res = this.db.sqlite
+        .prepare(
+          `UPDATE seasons
+           SET roster_json = ?, team_stats_json = ?, map_lineup_json = ?, tactical_profile_json = ?,
+               scout_pack_json = NULL, igl_player_id = ?, revision = revision + 1, updated_at = ?
+           WHERE id = ? AND revision = ?`
+        )
+        .run(
+          JSON.stringify(nextRoster),
+          JSON.stringify(teamStats),
+          JSON.stringify(mapLineup),
+          JSON.stringify(tacticProfile),
+          iglId,
+          now,
+          season.id,
+          season.revision
+        );
+      assertChanges(res.changes, 'SEASON_CONFLICT', '球探签约并发冲突，请重试');
+
+      return { retainedCount, swappedCount, validation };
+    });
+
+    return {
+      retainedCount: txRes.retainedCount,
+      swappedCount: txRes.swappedCount,
+      validation: txRes.validation,
+      season: this.getSeasonView(userId, seasonId),
+    };
+  }
+
+  rerollTransferPack(userId: string, seasonId: string) {
+    const txRes = this.db.transaction(() => {
+      const season = this.getOwnedSeason(userId, seasonId);
+      if (!season.reinforce_pack_json) {
+        throw new HttpError(409, 'NO_TRANSFER_WINDOW', '当前没有待处理的转会补强包');
+      }
+      if ((season.transfer_rerolls_left ?? 0) <= 0) {
+        throw new HttpError(409, 'NO_REROLLS_LEFT', '本转会窗刷新机会已用完');
+      }
+
+      const { career, revision: careerRev } = this.loadCareerRow(userId);
+      const currentRoster = JSON.parse(season.roster_json) as PlayerCard[];
+      const oldPack = JSON.parse(season.reinforce_pack_json) as GeneratedPack;
+      const nextRerollCount = (season.transfer_reroll_count ?? 0) + 1;
+      const nextRerollsLeft = Math.max(0, (season.transfer_rerolls_left ?? 0) - 1);
+      const kind = oldPack.kind === 'summit' ? 'summit' : 'enhanced';
+
+      const freshPack = generateGlobalMixPack(
+        `${season.seed}:transfer:${oldPack.packIndex}`,
+        kind,
+        oldPack.packIndex,
+        {
+          excludePlayerIds: new Set(currentRoster.map((c) => c.playerId)),
+          stageIndex: oldPack.packIndex,
+          rerollCount: nextRerollCount,
+        }
+      );
+
+      for (const c of freshPack.cards) career.unlockedCardIds.push(c.cardId);
+      const now = new Date().toISOString();
+
+      this.saveCareer(userId, career, careerRev);
+      const res = this.db.sqlite
+        .prepare(
+          `UPDATE seasons
+           SET reinforce_pack_json = ?, transfer_rerolls_left = ?, transfer_reroll_count = ?,
+               revision = revision + 1, updated_at = ?
+           WHERE id = ? AND revision = ?`
+        )
+        .run(
+          JSON.stringify(freshPack),
+          nextRerollsLeft,
+          nextRerollCount,
+          now,
+          season.id,
+          season.revision
+        );
+      assertChanges(res.changes, 'SEASON_CONFLICT', '转会池刷新并发冲突，请重试');
+
+      return { pack: freshPack, transferRerollsLeft: nextRerollsLeft };
+    });
+
+    return {
+      pack: txRes.pack,
+      transferRerollsLeft: txRes.transferRerollsLeft,
+      season: this.getSeasonView(userId, seasonId),
+    };
   }
 
   confirmTransfer(userId: string, seasonId: string, input: { cardIds: string[]; iglPlayerId?: string }) {
@@ -1831,19 +2416,27 @@ export class CampaignService {
 
       const currentIds = new Set(currentRoster.map((c) => c.cardId));
       const retainedCount = nextRoster.filter((c) => currentIds.has(c.cardId)).length;
+      const swappedCount = 5 - retainedCount;
+      const maxSwaps = pack.maxSwaps ?? PACK_MAX_SWAPS.enhanced;
+      if (swappedCount > maxSwaps) {
+        throw new HttpError(400, 'TRANSFER_SWAP_LIMIT', `单次转会窗最多更换 ${maxSwaps} 名选手（当前更换了 ${swappedCount} 人）`);
+      }
+
       const keepRatio = retainedCount / 5;
 
       const teamStats = JSON.parse(season.team_stats_json) as TeamStats;
       const mapLineup = JSON.parse(season.map_lineup_json) as Record<MapId, number>;
       const tacticProfile = JSON.parse(season.tactical_profile_json) as TacticalProfile;
 
-      teamStats.羁绊 = clamp(25 + (teamStats.羁绊 - 25) * keepRatio + validation.sameTeamPairs * 2);
-      teamStats.熟练 = clamp(45 + (teamStats.熟练 - 45) * keepRatio);
-      for (const m of MAP_IDS) {
-        mapLineup[m] = clamp(50 + ((mapLineup[m] ?? 50) - 50) * keepRatio);
+      if (swappedCount > 0) {
+        teamStats.羁绊 = clamp(25 + (teamStats.羁绊 - 25) * keepRatio + validation.sameTeamPairs * 2);
+        teamStats.熟练 = clamp(45 + (teamStats.熟练 - 45) * keepRatio);
+        for (const m of MAP_IDS) {
+          mapLineup[m] = clamp(50 + ((mapLineup[m] ?? 50) - 50) * keepRatio);
+        }
+        tacticProfile.attack = tacticProfile.attack.map((v) => clamp(50 + (v - 50) * keepRatio)) as [number, number, number, number, number];
+        tacticProfile.defense = tacticProfile.defense.map((v) => clamp(50 + (v - 50) * keepRatio)) as [number, number, number, number, number];
       }
-      tacticProfile.attack = tacticProfile.attack.map((v) => clamp(50 + (v - 50) * keepRatio)) as [number, number, number, number, number];
-      tacticProfile.defense = tacticProfile.defense.map((v) => clamp(50 + (v - 50) * keepRatio)) as [number, number, number, number, number];
 
       const iglId =
         input.iglPlayerId && nextRoster.some((c) => c.playerId === input.iglPlayerId)
@@ -1855,7 +2448,8 @@ export class CampaignService {
         .prepare(
           `UPDATE seasons
            SET roster_json = ?, team_stats_json = ?, map_lineup_json = ?, tactical_profile_json = ?,
-               reinforce_pack_json = NULL, igl_player_id = ?, revision = revision + 1, updated_at = ?
+               reinforce_pack_json = NULL, transfer_rerolls_left = 0, transfer_reroll_count = 0,
+               igl_player_id = ?, revision = revision + 1, updated_at = ?
            WHERE id = ? AND revision = ?`
         )
         .run(
@@ -1870,11 +2464,12 @@ export class CampaignService {
         );
       assertChanges(res.changes, 'SEASON_CONFLICT', '转会提交并发冲突，请重试');
 
-      return { retainedCount, validation };
+      return { retainedCount, swappedCount, validation };
     });
 
     return {
       retainedCount: txRes.retainedCount,
+      swappedCount: txRes.swappedCount,
       validation: txRes.validation,
       season: this.getSeasonView(userId, seasonId),
     };
@@ -1928,6 +2523,132 @@ export class CampaignService {
       .get(season.id, season.stage_index);
 
     const homeInput = roster.length === 5 ? this.buildHomeRosterInput(season, career) : null;
+    const excludePlayerIds = new Set(roster.map((p) => p.playerId));
+    const stageResults = JSON.parse(season.stage_results_json) as Array<PlayerStageResultInput & Record<string, unknown>>;
+    const completedStageCount = season.status === 'completed' ? SEASON_2027_STAGES.length : season.stage_index;
+    const leagueStandings: LeagueStandingEntry[] = buildCnLeagueStandings(
+      season.seed,
+      season.club_id,
+      stageResults,
+      completedStageCount
+    );
+
+    const pendingGfInfo =
+      season.status === 'active' && homeInput
+        ? this.resolvePendingGrandFinal(season, excludePlayerIds)
+        : null;
+    const pendingGrandFinal: GrandFinalOpportunity | null = pendingGfInfo?.opportunity ?? null;
+
+    let nextOpponentPreview: OpponentScoutingPreview | null = null;
+    let stageBracket: StageBracketSummary | null = null;
+
+    if (homeInput) {
+      const perks = getPrestigeScoutingPerks(career.coach.声望);
+      const currentStage = SEASON_2027_STAGES[season.stage_index] ?? SEASON_2027_STAGES[0]!;
+      const stageMatches = this.getStageMatches(season.id, season.stage_index).filter(
+        (m) => !this.isMatchSandbox(m)
+      );
+      const openFormalMatch = stageMatches.find((m) => m.status !== 'completed');
+
+      if (season.status === 'active') {
+        let previewRoster: TeamRosterInput;
+        let previewBestOf: 3 | 5;
+        let previewRoundLabel: string;
+
+        if (openFormalMatch) {
+          previewRoster = JSON.parse(openFormalMatch.away_roster_json) as TeamRosterInput;
+          previewBestOf = openFormalMatch.best_of === 5 ? 5 : 3;
+          previewRoundLabel =
+            previewBestOf === 5
+              ? `${currentStage.name} · 总决赛 BO5`
+              : `${currentStage.name} · 半决赛 BO3`;
+        } else if (pendingGrandFinal) {
+          previewRoster = buildAiTeamRoster(
+            `${season.seed}:s${currentStage.index}`,
+            pendingGrandFinal.finalOpponentClubId,
+            pendingGrandFinal.finalOpponentRegion,
+            excludePlayerIds
+          );
+          previewBestOf = 5;
+          previewRoundLabel = `${currentStage.name} · 总决赛 BO5`;
+        } else {
+          previewRoster = this.selectStageSemifinalOpponent(season, homeInput, currentStage).opponent.rosterSnapshot;
+          previewBestOf = 3;
+          previewRoundLabel = `${currentStage.name} · 半决赛 BO3`;
+        }
+
+        nextOpponentPreview = buildOpponentScouting(previewRoster, activeMaps, {
+          roundLabel: previewRoundLabel,
+          bestOf: previewBestOf,
+          revealedMapCount: perks.revealedOpponentMaps,
+          revealStarCondition: perks.revealOpponentStarCondition,
+        });
+      }
+
+      const bracketStageIndex = Math.min(season.stage_index, SEASON_2027_STAGES.length - 1);
+      const bracketStage = SEASON_2027_STAGES[bracketStageIndex] ?? SEASON_2027_STAGES[0]!;
+      const bracketMatches =
+        bracketStageIndex === season.stage_index
+          ? stageMatches
+          : this.getStageMatches(season.id, bracketStageIndex).filter((m) => !this.isMatchSandbox(m));
+      const semiMatch = bracketMatches.find((m) => m.best_of === 3);
+      const finalMatch = bracketMatches.find((m) => m.best_of === 5);
+
+      const semiOpponentClubId = semiMatch
+        ? (semiMatch.away_club_id ?? (JSON.parse(semiMatch.away_roster_json) as TeamRosterInput).id)
+        : (() => {
+            const featured = this.selectStageSemifinalOpponent(season, homeInput, bracketStage).opponent;
+            return featured.clubId ?? featured.rosterSnapshot.id;
+          })();
+
+      let playerStatus: 'upcoming' | 'in_final' | 'completed' = 'upcoming';
+      let semiScoreHome: number | null = null;
+      let semiScoreAway: number | null = null;
+      let finalOpponentClubId: string | null = null;
+      let finalScoreHome: number | null = null;
+      let finalScoreAway: number | null = null;
+
+      if (finalMatch && finalMatch.status === 'completed') {
+        playerStatus = 'completed';
+        semiScoreHome = semiMatch?.score_home_maps ?? 2;
+        semiScoreAway = semiMatch?.score_away_maps ?? 0;
+        finalOpponentClubId =
+          finalMatch.away_club_id ?? (JSON.parse(finalMatch.away_roster_json) as TeamRosterInput).id;
+        finalScoreHome = finalMatch.score_home_maps;
+        finalScoreAway = finalMatch.score_away_maps;
+      } else if (
+        semiMatch &&
+        semiMatch.status === 'completed' &&
+        semiMatch.score_home_maps < semiMatch.score_away_maps
+      ) {
+        playerStatus = 'completed';
+        semiScoreHome = semiMatch.score_home_maps;
+        semiScoreAway = semiMatch.score_away_maps;
+      } else if (pendingGrandFinal || finalMatch) {
+        playerStatus = 'in_final';
+        semiScoreHome = semiMatch?.score_home_maps ?? 2;
+        semiScoreAway = semiMatch?.score_away_maps ?? 0;
+        finalOpponentClubId = finalMatch
+          ? (finalMatch.away_club_id ?? (JSON.parse(finalMatch.away_roster_json) as TeamRosterInput).id)
+          : (pendingGrandFinal?.finalOpponentClubId ?? null);
+      }
+
+      stageBracket = buildStageBracketSummary({
+        seed: season.seed,
+        stageIndex: bracketStageIndex,
+        playerClubId: season.club_id,
+        semiOpponentClubId,
+        semiScoreHome,
+        semiScoreAway,
+        finalOpponentClubId,
+        finalScoreHome,
+        finalScoreAway,
+        playerStatus,
+        excludePlayerIds,
+      });
+    }
+
+    const playerMomentum = this.computePlayerMomentum(season, career, roster);
 
     return {
       id: season.id,
@@ -1949,12 +2670,14 @@ export class CampaignService {
       tacticalProfile: JSON.parse(season.tactical_profile_json),
       tacticPriorities: JSON.parse(season.tactic_priorities_json),
       seasonalBuffs: JSON.parse(season.seasonal_buffs_json),
-      fivePillars: homeInput ? summarizeTeamFivePillars(homeInput) : null,
+      fivePillars: homeInput ? summarizeTeamFivePillars(homeInput, undefined, undefined, activeMaps) : null,
       starterPacks: season.status === 'drafting' ? JSON.parse(season.starter_packs_json) : undefined,
       draftLineupsByPack: season.status === 'drafting' ? JSON.parse(season.draft_lineups_by_pack_json) : undefined,
       reinforcePack: season.reinforce_pack_json ? JSON.parse(season.reinforce_pack_json) : null,
+      pendingScoutPack: season.scout_pack_json ? (JSON.parse(season.scout_pack_json) as PendingScoutPack) : null,
+      transferRerollsLeft: season.transfer_rerolls_left ?? 0,
       championshipPoints: season.championship_points,
-      stageResults: JSON.parse(season.stage_results_json),
+      stageResults,
       missedMastersCatchup: season.missed_masters_catchup === 1,
       iglPlayerId: season.igl_player_id,
       stagePrep: prep
@@ -1969,11 +2692,17 @@ export class CampaignService {
           }
         : null,
       currentMatch: currentMatch ?? null,
+      pendingGrandFinal,
+      nextOpponentPreview,
+      stageBracket,
+      leagueStandings,
+      playerMomentum,
     };
   }
 
   getMatchView(userId: string, matchId: string) {
-    const { match } = this.getOwnedMatch(userId, matchId);
+    const { match, season } = this.getOwnedMatch(userId, matchId);
+    const career = this.loadCareer(userId);
     const roundSummaries = this.db.sqlite
       .prepare(
         `SELECT map_index, round_number, summary_json, event_count,
@@ -2004,17 +2733,31 @@ export class CampaignService {
     }
 
     const liveMapState = JSON.parse(match.live_map_state_json) as LiveMapState;
+    const awayRoster = JSON.parse(match.away_roster_json) as TeamRosterInput;
+    const activeMaps = JSON.parse(season.active_maps_json) as MapId[];
+    const stage = SEASON_2027_STAGES[match.stage_index] ?? SEASON_2027_STAGES[0]!;
+    const bestOf: 3 | 5 = match.best_of === 5 ? 5 : 3;
+    const roundLabel = bestOf === 5 ? `${stage.name} · 总决赛 BO5` : `${stage.name} · 半决赛 BO3`;
+    const perks = getPrestigeScoutingPerks(career.coach.声望);
+    const scouting: OpponentScoutingPreview = buildOpponentScouting(awayRoster, activeMaps, {
+      roundLabel,
+      bestOf,
+      revealedMapCount: perks.revealedOpponentMaps,
+      revealStarCondition: perks.revealOpponentStarCondition,
+    });
 
     return {
       id: match.id,
       seasonId: match.season_id,
       stageIndex: match.stage_index,
       bestOf: match.best_of,
+      roundLabel,
       status: match.status,
       awayTeamType: match.away_team_type,
       isSandbox: match.away_team_type === 'custom_sandbox' || Boolean(liveMapState.sandbox),
       awayClubId: match.away_club_id,
-      awayRoster: JSON.parse(match.away_roster_json),
+      awayRoster,
+      scouting,
       vetoState: JSON.parse(match.veto_state_json),
       seriesMaps: JSON.parse(match.series_maps_json),
       currentMapIndex: match.current_map_index,

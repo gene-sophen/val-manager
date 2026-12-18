@@ -5,6 +5,7 @@ import type {
   CatalogResponse,
   EconomyDirective,
   EventOutcomeResult,
+  GeneratedPack,
   LegacyImportSummary,
   MapId,
   MatchView,
@@ -12,6 +13,7 @@ import type {
   PrepActionResult,
   RosterValidation,
   RoundFrameSummary,
+  ScoutFocus,
   SeasonView,
   Side,
   StepRoundResponse,
@@ -97,6 +99,34 @@ export function agentAvatarUrl(agentName: string): string {
   return assetUrl(`英雄头像/${file}`);
 }
 
+/**
+ * Produce a bounded pure-ASCII Idempotency-Key (<= 64 chars) using FNV-1a hashing
+ * so non-ASCII Chinese cardIds or long payloads never trigger Fetch ISO-8859-1 header TypeError.
+ */
+export function asciiIdemKey(prefix: string, raw: string): string {
+  const safePrefix =
+    prefix
+      .replace(/[^a-zA-Z0-9_-]/g, '')
+      .slice(0, 24) || 'req';
+
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    h1 ^= code & 0xff;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h1 ^= (code >>> 8) & 0xff;
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+
+    h2 ^= code;
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+    h2 = ((h2 << 13) | (h2 >>> 19)) >>> 0;
+  }
+
+  const hashPart = `${h1.toString(36)}-${h2.toString(36)}`;
+  return `${safePrefix}-${hashPart}`.slice(0, 64);
+}
+
 async function request<T>(
   method: string,
   path: string,
@@ -177,7 +207,7 @@ export const api = {
   confirmRoster: (seasonId: string, packIndex: number, cardIds: string[], iglPlayerId?: string) =>
     request<SeasonView>('POST', `/api/seasons/${seasonId}/roster/confirm`, {
       body: { packIndex, cardIds, iglPlayerId },
-      idempotencyKey: `confirm-roster-${seasonId}-${packIndex}`,
+      idempotencyKey: asciiIdemKey('confirm-roster', `${seasonId}:${packIndex}:${cardIds.join(',')}`),
     }),
   applyPrepAction: (
     seasonId: string,
@@ -187,18 +217,50 @@ export const api = {
   ) =>
     request<{ result: PrepActionResult; season: SeasonView }>('POST', `/api/seasons/${seasonId}/prep/action`, {
       body: payload,
-      idempotencyKey: `prep-${seasonId}-s${stageIndex}-p${pointsSpent}-${String(payload.actionId ?? 'action')}`,
+      idempotencyKey: asciiIdemKey(
+        'prep',
+        `${seasonId}:s${stageIndex}:p${pointsSpent}:${String(payload.actionId ?? 'action')}:${JSON.stringify(payload)}`
+      ),
     }),
   resolveEvent: (seasonId: string, stageIndex: number, optionId: string) =>
     request<{ outcome: EventOutcomeResult; season: SeasonView }>('POST', `/api/seasons/${seasonId}/prep/event`, {
       body: { optionId },
-      idempotencyKey: `event-${seasonId}-s${stageIndex}-${optionId}`,
+      idempotencyKey: asciiIdemKey('event', `${seasonId}:s${stageIndex}:${optionId}`),
     }),
   confirmTransfer: (seasonId: string, cardIds: string[], iglPlayerId?: string, stageIndex = 0) =>
-    request<{ retainedCount: number; season: SeasonView }>('POST', `/api/seasons/${seasonId}/transfer/confirm`, {
+    request<{ retainedCount: number; swappedCount?: number; season: SeasonView }>('POST', `/api/seasons/${seasonId}/transfer/confirm`, {
       body: { cardIds, iglPlayerId },
-      idempotencyKey: `transfer-${seasonId}-s${stageIndex}-${cardIds.join(',')}`,
+      idempotencyKey: asciiIdemKey('transfer', `${seasonId}:s${stageIndex}:${cardIds.join(',')}:${iglPlayerId ?? ''}`),
     }),
+  rerollTransfer: (seasonId: string, stageIndex = 0, attempt = 1) =>
+    request<{ pack: GeneratedPack; transferRerollsLeft: number; season: SeasonView }>(
+      'POST',
+      `/api/seasons/${seasonId}/transfer/reroll`,
+      {
+        idempotencyKey: asciiIdemKey('tx-reroll', `${seasonId}:s${stageIndex}:r${attempt}`),
+      }
+    ),
+  openScoutPack: (seasonId: string, focus: ScoutFocus, stageIndex = 0) =>
+    request<{ pack: GeneratedPack; season: SeasonView }>('POST', `/api/seasons/${seasonId}/scout/open`, {
+      body: { focus },
+      idempotencyKey: asciiIdemKey('scout-open', `${seasonId}:s${stageIndex}:${focus}`),
+    }),
+  resolveScoutPack: (
+    seasonId: string,
+    payload: { cardIds?: string[]; skip?: boolean; iglPlayerId?: string },
+    stageIndex = 0
+  ) =>
+    request<{ retainedCount: number; swappedCount: number; season: SeasonView }>(
+      'POST',
+      `/api/seasons/${seasonId}/scout/resolve`,
+      {
+        body: payload,
+        idempotencyKey: asciiIdemKey(
+          'scout-resolve',
+          `${seasonId}:s${stageIndex}:${payload.skip ? 'skip' : (payload.cardIds ?? []).join(',')}`
+        ),
+      }
+    ),
   abandonSeason: (seasonId: string) =>
     request<{ archived: Record<string, unknown>; career: CareerProfile }>('POST', `/api/seasons/${seasonId}/abandon`),
 

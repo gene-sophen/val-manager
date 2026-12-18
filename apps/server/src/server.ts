@@ -537,6 +537,24 @@ export function createAppServer(options: AppServerOptions = {}) {
         }));
         return;
       }
+      if (method === 'POST' && (m = pathname.match(/^\/api\/seasons\/([^/]+)\/transfer\/reroll$/))) {
+        respond(200, service.rerollTransferPack(userId, m[1]!));
+        return;
+      }
+      if (method === 'POST' && (m = pathname.match(/^\/api\/seasons\/([^/]+)\/scout\/open$/))) {
+        const body = await getJsonBody();
+        respond(200, service.openScoutPack(userId, m[1]!, typeof body.focus === 'string' ? body.focus : 'any'));
+        return;
+      }
+      if (method === 'POST' && (m = pathname.match(/^\/api\/seasons\/([^/]+)\/scout\/resolve$/))) {
+        const body = await getJsonBody();
+        respond(200, service.resolveScoutPack(userId, m[1]!, {
+          cardIds: Array.isArray(body.cardIds) ? body.cardIds.map(String) : undefined,
+          skip: Boolean(body.skip),
+          iglPlayerId: body.iglPlayerId ? String(body.iglPlayerId) : undefined,
+        }));
+        return;
+      }
       if (method === 'POST' && (m = pathname.match(/^\/api\/seasons\/([^/]+)\/abandon$/))) {
         respond(200, service.abandonSeason(userId, m[1]!));
         return;

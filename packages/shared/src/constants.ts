@@ -4,6 +4,7 @@ import type {
   CardTier,
   DefenseTactic,
   MapId,
+  PackKind,
   Region,
   Side,
 } from './types.ts';
@@ -14,14 +15,44 @@ export const MAX_IMPORTS = 2;
 export const ROSTER_SIZE = 5;
 
 export const GLOBAL_PACK_WEIGHTS = Object.freeze({
-  CN: 0.75,
-  IMPORT: 0.25,
+  CN: 0.76,
+  IMPORT: 0.24,
 });
 
-export const PACK_TIER_ODDS: Record<'starter' | 'enhanced' | 'summit', Record<CardTier, number>> = {
-  starter: { 钻: 0.05, 金: 0.15, 银: 0.30, 铜: 0.50 },
-  enhanced: { 钻: 0.075, 金: 0.225, 银: 0.45, 铜: 0.25 },
-  summit: { 钻: 0.10, 金: 0.30, 银: 0.60, 铜: 0.0 },
+/** CN baseline odds per unified pack tier (calibrated to keep 5-man power in the 74→86 sweet spot) */
+export const PACK_TIER_ODDS: Record<PackKind, Record<CardTier, number>> = {
+  starter: { 钻: 0.01, 金: 0.06, 银: 0.45, 铜: 0.48 },
+  scout: { 钻: 0.02, 金: 0.10, 银: 0.76, 铜: 0.12 },
+  enhanced: { 钻: 0.03, 金: 0.14, 银: 0.65, 铜: 0.18 },
+  summit: { 钻: 0.06, 金: 0.18, 银: 0.76, 铜: 0.0 },
+};
+
+/**
+ * Elite Import Pool odds ("洋爹外援池"):
+ * Overseas slots NEVER roll Bronze (铜=0) and heavily favor Gold/Diamond + upper-tier Silver
+ * so spending one of the 2 precious import slots always feels genuinely impactful.
+ */
+export const IMPORT_PACK_TIER_ODDS: Record<PackKind, Record<CardTier, number>> = {
+  starter: { 钻: 0.08, 金: 0.44, 银: 0.48, 铜: 0.0 },
+  scout: { 钻: 0.09, 金: 0.43, 银: 0.48, 铜: 0.0 },
+  enhanced: { 钻: 0.12, 金: 0.48, 银: 0.40, 铜: 0.0 },
+  summit: { 钻: 0.20, 金: 0.55, 银: 0.25, 铜: 0.0 },
+};
+
+/** Minimum 3D average for overseas Silver pulls to avoid weak filler imports */
+export const IMPORT_SILVER_POWER_FLOOR = 71;
+
+export const PACK_CARD_COUNTS: Record<PackKind, number> = {
+  starter: 8,
+  scout: 3,
+  enhanced: 8,
+  summit: 8,
+};
+
+export const PACK_MAX_SWAPS: Record<Exclude<PackKind, 'starter'>, number> = {
+  scout: 1,
+  enhanced: 2,
+  summit: 2,
 };
 
 export const CN_CLUBS = [
@@ -217,8 +248,8 @@ export const TIMEOUT_BURST_WEIGHTS: readonly [number, number, number, number, nu
 export const TIMEOUT_BURST_ROUNDS = 3;
 
 export const FIVE_PILLAR_CONFIG = Object.freeze({
-  /** Logistic scale calibrated so ~±12 advantage ≈ ±12% single-round win probability */
-  roundScale: 22,
+  /** Logistic scale calibrated for wider 24-96 club/map/tactic spreads while keeping balanced 55-58% single-pillar swings */
+  roundScale: 24,
   /** Anchor for compressing raw player mean without touching authored card values */
   playerAnchor: 70,
   /** Player raw mean slope (compresses 33-pt tier gulf into ~±9% round swing budget) */
@@ -230,16 +261,16 @@ export const FIVE_PILLAR_CONFIG = Object.freeze({
   /** Coach pillar weights: Tactics + Clutch scale → ~±8% swing budget */
   coachTacticsWeight: 0.15,
   coachClutchMatchupSlope: 0.012,
-  /** Map + Composition pillar → ~±6.5% swing budget */
-  mapKnowledgeWeight: 0.10,
+  /** Map + Composition pillar → impactful 35-pt map gaps (~±6-8% round swing) */
+  mapKnowledgeWeight: 0.12,
   agentFitWeight: 0.22,
   missingControllerPenalty: -2.2,
   missingInitiatorPenalty: -1.6,
   /** Tactics pillar → ~±8-11% swing budget (higher during timeout burst) */
   tacticMatchupWeight: 1.45,
-  tacticProficiencyWeight: 0.085,
-  timeoutBurstBonus: 1.6,
-  /** Spatial engine stat injection coefficients aligned to the exact same 5-pillar budget */
+  tacticProficiencyWeight: 0.10,
+  timeoutBurstBonus: 1.75,
+  /** Spatial engine stat injection coefficients calibrated for balanced 9-map mirror geometry */
   spatial: Object.freeze({
     playerSlope: 0.22,
     bondSynCoef: 0.16,

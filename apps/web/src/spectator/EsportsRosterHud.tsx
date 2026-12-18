@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import type { ReplayUnitState } from './replay-engine';
 
 interface EsportsRosterHudProps {
@@ -17,6 +18,23 @@ function formatArmor(armor: string): string {
   return '无甲';
 }
 
+function useIsCompactViewport(): boolean {
+  const [isCompact, setIsCompact] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(max-width: 639px)').matches : false
+  );
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 639px)');
+    const onChange = (e: MediaQueryListEvent) => setIsCompact(e.matches);
+    setIsCompact(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
+  return isCompact;
+}
+
 export function EsportsRosterHud({
   homeTeamName,
   awayTeamName,
@@ -24,8 +42,21 @@ export function EsportsRosterHud({
   focusedUnitId = null,
   onSelectUnit,
 }: EsportsRosterHudProps) {
+  const isCompact = useIsCompactViewport();
+  const [mobileTeam, setMobileTeam] = useState<'home' | 'away'>('home');
+
   const homeUnits = units.filter((u) => u.teamSlot === 'home');
   const awayUnits = units.filter((u) => u.teamSlot === 'away');
+  const homeAlive = homeUnits.filter((u) => u.alive).length;
+  const awayAlive = awayUnits.filter((u) => u.alive).length;
+
+  useEffect(() => {
+    if (!focusedUnitId) return;
+    const focused = units.find((u) => u.id === focusedUnitId);
+    if (focused) {
+      setMobileTeam(focused.teamSlot);
+    }
+  }, [focusedUnitId, units]);
 
   if (!homeUnits.length && !awayUnits.length) return null;
 
@@ -93,6 +124,35 @@ export function EsportsRosterHud({
     );
   };
 
+  if (isCompact) {
+    const activeUnits = mobileTeam === 'home' ? homeUnits : awayUnits;
+    return (
+      <section className="card stack" style={{ padding: 10, gap: 8 }}>
+        <div className="segmented mobile-only-hud-tabs" style={{ width: '100%' }}>
+          <button
+            type="button"
+            style={{ flex: 1, fontSize: 12 }}
+            aria-pressed={mobileTeam === 'home'}
+            onClick={() => setMobileTeam('home')}
+          >
+            {homeTeamName} ({homeAlive}/5)
+          </button>
+          <button
+            type="button"
+            style={{ flex: 1, fontSize: 12 }}
+            aria-pressed={mobileTeam === 'away'}
+            onClick={() => setMobileTeam('away')}
+          >
+            {awayTeamName} ({awayAlive}/5)
+          </button>
+        </div>
+        <div className="stack" style={{ gap: 6 }}>
+          {activeUnits.map(renderRow)}
+        </div>
+      </section>
+    );
+  }
+
   return (
     <section className="card" style={{ padding: 10 }}>
       <div className="hud-roster-grid-2col">
@@ -100,7 +160,7 @@ export function EsportsRosterHud({
           <div className="row-between" style={{ padding: '0 2px' }}>
             <strong style={{ fontSize: 13, color: 'var(--blue)' }}>{homeTeamName}</strong>
             <span className="num" style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-muted)' }}>
-              {homeUnits.filter((u) => u.alive).length}/5 存活
+              {homeAlive}/5 存活
             </span>
           </div>
           {homeUnits.map(renderRow)}
@@ -109,7 +169,7 @@ export function EsportsRosterHud({
           <div className="row-between" style={{ padding: '0 2px' }}>
             <strong style={{ fontSize: 13, color: 'var(--red)' }}>{awayTeamName}</strong>
             <span className="num" style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-muted)' }}>
-              {awayUnits.filter((u) => u.alive).length}/5 存活
+              {awayAlive}/5 存活
             </span>
           </div>
           {awayUnits.map(renderRow)}

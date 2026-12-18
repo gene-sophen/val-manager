@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  getAgentRole,
   isImportRegion,
   loadGlobalCatalog,
   MAP_IDS,
@@ -14,7 +15,11 @@ import {
   applyVetoDecision,
   archiveAbandonedSeason,
   buildAiTeamRoster,
+  buildCnLeagueRosterList,
+  buildCnLeagueStandings,
   buildMapReview,
+  buildOpponentScouting,
+  buildStageBracketSummary,
   chooseSmartAiMap,
   chooseSmartAiSide,
   CN_CLUB_STARTING_PROFILES,
@@ -26,14 +31,19 @@ import {
   evaluateFivePillars,
   evaluateVeteranReunion,
   finalizeVetoMaps,
+  generateGlobalMixPack,
+  generateScoutMiniPack,
   generateStarterThreePacks,
   getPrestigeScoutingPerks,
   getStagePrepBudget,
   importLegacyV026Backup,
+  INTERNATIONAL_CLUBS,
   quickSimulateMap,
   recommendAgents,
   selectFeaturedMatch,
   settleMapProgression,
+  simulateOtherSemifinal,
+  summarizeTeamFivePillars,
   validateRoster,
 } from '../src/index.ts';
 
@@ -93,8 +103,8 @@ test('2027 global mix packs follow ~75/25 CN/Import split and enforce max 2 impo
 test('smart map veto uses empirical side baselines, non-hardcoded AI side, and triggers respect-ban attribution', () => {
   const home = buildAiTeamRoster('veto-seed', 'EDG', 'CN');
   const away = buildAiTeamRoster('veto-seed', 'BLG', 'CN');
-  home.mapKnowledge.ascent = 82;
-  away.mapKnowledge.ascent = 50;
+  home.mapKnowledge.ascent = 94;
+  away.mapKnowledge.ascent = 36;
 
   // Defense-favored Ascent + defense-leaning AI should choose defense!
   away.tacticalProfile.attack = [45, 45, 45, 45, 45];
@@ -125,30 +135,38 @@ test('stage 2-point prep actions enforce real trade-offs, unlock seasonal agents
   team.mapKnowledge.ascent = 66;
   team.mapKnowledge.split = 50;
 
-  // Intense scrim: +8 mastery, +3 bond, -9 form trade-off
+  // Intense scrim: +13 mastery, +5 bond, -8 form trade-off
   const scrimRes = applyStagePrepAction(team, { actionId: 'team_intense_scrim' });
-  assert.equal(team.team.熟练, 58);
-  assert.equal(team.team.羁绊, 53);
-  assert.equal(team.team.状态, 51);
+  assert.equal(team.team.熟练, 63);
+  assert.equal(team.team.羁绊, 55);
+  assert.equal(team.team.状态, 52);
   assert.ok(scrimRes.attribution.title.includes('魔鬼合练'));
 
-  // Player stat focus: +6 primary, +2 secondary, -1 form
+  // Player stat focus: +10 primary, +4 secondary on target, +2 primary on all 4 teammates, -2 form
   const p0 = team.players[0]!;
+  const p1 = team.players[1]!;
   applyStagePrepAction(team, { actionId: 'player_stat_focus', targetPlayerId: p0.playerId, targetStat: 'AIM' });
-  assert.equal(team.seasonalBuffs?.[p0.playerId]?.aimBonus, 6);
-  assert.equal(team.seasonalBuffs?.[p0.playerId]?.senBonus, 2);
+  assert.equal(team.seasonalBuffs?.[p0.playerId]?.aimBonus, 10);
+  assert.equal(team.seasonalBuffs?.[p0.playerId]?.senBonus, 4);
+  assert.equal(team.seasonalBuffs?.[p1.playerId]?.aimBonus, 2);
   assert.equal(team.team.状态, 50);
 
-  // Map signature drill: Ascent 66 -> 77 (becomes signature!), Split cools 50 -> 48.5
-  const mapRes = applyStagePrepAction(team, { actionId: 'map_signature_drill', targetMapId: 'ascent' });
-  assert.equal(team.mapKnowledge.ascent, 77);
-  assert.equal(team.mapKnowledge.split, 48.5);
+  // Map signature drill: Ascent 66 -> 82 (+16, becomes signature!), only 2 weakest non-target maps cool by -2
+  const beforeMapSummary = summarizeTeamFivePillars(team, undefined, undefined, MAP_IDS.slice(0, 7)).mapComp;
+  const mapRes = applyStagePrepAction(team, { actionId: 'map_signature_drill', targetMapId: 'ascent' }, MAP_IDS.slice(0, 7));
+  assert.equal(team.mapKnowledge.ascent, 82);
   assert.ok(mapRes.attribution.title.includes('绝活图'));
+  const afterMapSummary = summarizeTeamFivePillars(team, undefined, undefined, MAP_IDS.slice(0, 7)).mapComp;
+  assert.ok(afterMapSummary >= beforeMapSummary + 2, `Core Top-5 map rating should visibly jump: ${beforeMapSummary} -> ${afterMapSummary}`);
 
-  // Player agent expansion feeds directly into agent recommender & rejects duplicates
+  // Player agent expansion unlocks agent AND grants SYN +4 / SEN +3, rejecting duplicates
   const newAgent = p0.agents.includes('炼狱') ? '哈泊' : '炼狱';
+  const synBefore = team.seasonalBuffs?.[p0.playerId]?.synBonus ?? 0;
+  const senBefore = team.seasonalBuffs?.[p0.playerId]?.senBonus ?? 0;
   applyStagePrepAction(team, { actionId: 'player_agent_expand', targetPlayerId: p0.playerId, targetAgent: newAgent });
   assert.ok(team.seasonalBuffs?.[p0.playerId]?.extraAgents.includes(newAgent));
+  assert.equal(team.seasonalBuffs?.[p0.playerId]?.synBonus, synBefore + 4);
+  assert.equal(team.seasonalBuffs?.[p0.playerId]?.senBonus, senBefore + 3);
   assert.throws(() =>
     applyStagePrepAction(team, { actionId: 'player_agent_expand', targetPlayerId: p0.playerId, targetAgent: newAgent })
   );
@@ -297,9 +315,11 @@ test('all 12 CN clubs have distinct non-flat team, coach, tactic, and 9-map star
     const scores = Object.values(p.mapKnowledge);
     const min = Math.min(...scores);
     const max = Math.max(...scores);
-    assert.ok(max - min >= 25, `${p.clubId} map spread too flat: ${min}..${max}`);
-    assert.ok(max >= 66 && max <= 72, `${p.clubId} strong map out of expected starting range: ${max}`);
-    assert.ok(min >= 35 && min <= 44, `${p.clubId} weak map out of expected starting range: ${min}`);
+    assert.ok(max - min >= 45, `${p.clubId} map spread too flat: ${min}..${max}`);
+    assert.ok(max >= 75 && max <= 85, `${p.clubId} strong map out of expected starting range: ${max}`);
+    assert.ok(min >= 22 && min <= 34, `${p.clubId} weak map out of expected starting range: ${min}`);
+    const atkSpread = Math.max(...p.attackProfile) - Math.min(...p.attackProfile);
+    assert.ok(atkSpread >= 20, `${p.clubId} attack profile spread too flat: ${atkSpread}`);
     coachTriples.add(`${p.coach.战术}/${p.coach.临场}/${p.coach.声望}`);
     teamTriples.add(`${p.team.羁绊}/${p.team.状态}/${p.team.熟练}`);
   }
@@ -464,4 +484,338 @@ test('BO5 map veto grants 1 ban each and legacy import matches diamonds cleanly 
   assert.equal(Object.prototype.hasOwnProperty.call(imported.career.familiarity, 'constructor'), false);
   assert.ok(imported.career.unlockedCardIds.some((id) => id.includes('diamond') && id.includes('24首尔')));
   assert.ok(imported.career.unlockedCardIds.some((id) => id.includes('diamond') && id.includes('25曼谷')));
+});
+
+test('INTERNATIONAL_CLUBS regions are accurate and CN clubs define boardGoal & rivals', () => {
+  const byId = new Map(INTERNATIONAL_CLUBS.map((c) => [c.id, c.region]));
+  assert.equal(byId.get('FNC'), 'EMEA');
+  assert.equal(byId.get('TH'), 'EMEA');
+  assert.equal(byId.get('PRX'), 'PAC');
+  assert.equal(byId.get('GEN'), 'PAC');
+  assert.equal(byId.get('T1'), 'PAC');
+  assert.equal(byId.get('G2'), 'AMER');
+  assert.equal(byId.get('NRG'), 'AMER');
+
+  for (const profile of Object.values(CN_CLUB_STARTING_PROFILES)) {
+    assert.ok(profile.boardGoal.trim().length >= 8, `${profile.clubId} missing boardGoal`);
+    assert.ok(profile.rivals.length >= 2, `${profile.clubId} missing rivals`);
+    assert.ok(!profile.rivals.includes(profile.clubId), `${profile.clubId} cannot rival itself`);
+  }
+});
+
+test('buildAiTeamRoster & buildCnLeagueRosterList exclude playerIds without duplicates', () => {
+  const baseEdg = buildAiTeamRoster('anti-dup-seed', 'EDG', 'CN');
+  const excludedIds = new Set(baseEdg.players.slice(0, 3).map((p) => p.playerId));
+
+  const filteredEdg = buildAiTeamRoster('anti-dup-seed', 'EDG', 'CN', excludedIds);
+  assert.equal(filteredEdg.players.length, 5);
+  assert.equal(new Set(filteredEdg.players.map((p) => p.playerId)).size, 5);
+  for (const p of filteredEdg.players) {
+    assert.equal(excludedIds.has(p.playerId), false, `Excluded player ${p.playerId} leaked into AI roster`);
+  }
+
+  const league = buildCnLeagueRosterList('anti-dup-seed', 'BLG', excludedIds);
+  assert.equal(league.length, 11);
+  for (const team of league) {
+    assert.equal(team.players.length, 5);
+    for (const p of team.players) {
+      assert.equal(excludedIds.has(p.playerId), false, `Excluded player ${p.playerId} leaked into ${team.id}`);
+    }
+  }
+});
+
+test('buildMapReview populates mvpSide matching MVP player side even with duplicate playerIds', () => {
+  const home = buildAiTeamRoster('mvp-side-seed', 'EDG', 'CN');
+  const away = buildAiTeamRoster('mvp-side-seed', 'BLG', 'CN');
+  const homeComp = recommendAgents(home.players, 'ascent');
+  const awayComp = recommendAgents(away.players, 'ascent');
+  const P: TacticalPriorities = { attack: [0, 1, 2, 3, 4], defense: [1, 0, 2, 3, 4] };
+  const match = runSpatialMatch({
+    seed: 'mvp-side-match',
+    mapId: 'ascent',
+    home,
+    away,
+    homeInitialSide: 'attack',
+    homeAgents: homeComp.agents,
+    awayAgents: awayComp.agents,
+    homePriorities: P,
+    awayPriorities: P,
+  });
+
+  const review = buildMapReview('ascent', match.rounds);
+  assert.ok(review.playerStats && review.playerStats.length === 10);
+  const top = review.playerStats[0]!;
+  assert.equal(review.mvpPlayerId, top.playerId);
+  assert.equal(review.mvpSide, top.side);
+
+  // Explicit duplicate-playerId check: away's ZmjjKK gets all kills while home also has ZmjjKK
+  const dupRound = {
+    round: 1,
+    mapId: 'ascent' as MapId,
+    winner: 'def' as const,
+    homeWon: false,
+    scoreHome: 0,
+    scoreAway: 1,
+    homeSide: 'attack' as const,
+    homeTactic: 'rush' as const,
+    awayTactic: 'trap' as const,
+    homeTacticName: '爆弹强攻',
+    awayTacticName: '诱敌设伏',
+    tacticMatchup: -3,
+    homeEconomyPlan: 'pistol',
+    awayEconomyPlan: 'pistol',
+    homeEconomyDirective: 'normal' as const,
+    homeAvgMoney: 800,
+    awayAvgMoney: 800,
+    expectedWinProb: 0.45,
+    ticks: 30,
+    summary: 'away ace',
+    keyRoundTag: null,
+    thrifty: false,
+    timeoutActive: false,
+    attributions: [],
+    events: [
+      {
+        t: 0,
+        type: 'round_start',
+        units: [
+          { id: 'A:0', name: 'ZmjjKK', playerId: 'zmjjkk', teamSlot: 'home', agent: '捷风' },
+          { id: 'B:0', name: 'ZmjjKK', playerId: 'zmjjkk', teamSlot: 'away', agent: '霓虹' },
+        ],
+      },
+      {
+        t: 10,
+        type: 'kill',
+        side: 'defense',
+        killerId: 'B:0',
+        killer: 'ZmjjKK',
+        killerPlayerId: 'zmjjkk',
+        victimId: 'A:0',
+        victim: 'ZmjjKK',
+        victimPlayerId: 'zmjjkk',
+        headshot: true,
+      },
+    ],
+  };
+  const dupReview = buildMapReview('ascent', [dupRound]);
+  assert.equal(dupReview.mvpPlayerId, 'zmjjkk');
+  assert.equal(dupReview.mvpSide, 'away');
+});
+
+test('simulateOtherSemifinal and buildStageBracketSummary are deterministic across all states', () => {
+  const sf2a = simulateOtherSemifinal('bracket-seed', 0, false, 'EDG', 'BLG');
+  const sf2b = simulateOtherSemifinal('bracket-seed', 0, false, 'EDG', 'BLG');
+  assert.deepEqual(sf2a, sf2b);
+  assert.ok(sf2a.teamA !== 'EDG' && sf2a.teamA !== 'BLG');
+  assert.ok(sf2a.teamB !== 'EDG' && sf2a.teamB !== 'BLG');
+  assert.ok(sf2a.scoreA === 2 || sf2a.scoreB === 2);
+  assert.ok(sf2a.scoreA + sf2a.scoreB === 2 || sf2a.scoreA + sf2a.scoreB === 3);
+
+  // Upcoming state
+  const upcoming = buildStageBracketSummary({
+    seed: 'bracket-seed',
+    stageIndex: 0,
+    playerClubId: 'EDG',
+    semiOpponentClubId: 'BLG',
+    playerStatus: 'upcoming',
+  });
+  assert.equal(upcoming.matches.length, 3);
+  assert.equal(upcoming.matches[0]?.label, '半决赛 A');
+  assert.equal(upcoming.matches[1]?.label, '半决赛 B');
+  assert.equal(upcoming.matches[2]?.label, '总决赛 BO5');
+  assert.equal(upcoming.matches[2]?.teamA, '待定');
+  assert.equal(upcoming.matches[2]?.teamB, '待定');
+  assert.equal(upcoming.champion, null);
+
+  // In-final state
+  const inFinal = buildStageBracketSummary({
+    seed: 'bracket-seed',
+    stageIndex: 0,
+    playerClubId: 'EDG',
+    semiOpponentClubId: 'BLG',
+    semiScoreHome: 2,
+    semiScoreAway: 1,
+    playerStatus: 'in_final',
+  });
+  assert.equal(inFinal.matches[0]?.winner, 'EDG');
+  assert.equal(inFinal.matches[1]?.winner, sf2a.winnerClubId);
+  assert.equal(inFinal.matches[2]?.teamA, 'EDG');
+  assert.equal(inFinal.matches[2]?.teamB, sf2a.winnerClubId);
+  assert.equal(inFinal.matches[2]?.isPlayerMatch, true);
+  assert.equal(inFinal.champion, null);
+
+  // Completed (player wins BO5 final)
+  const wonFinal = buildStageBracketSummary({
+    seed: 'bracket-seed',
+    stageIndex: 0,
+    playerClubId: 'EDG',
+    semiOpponentClubId: 'BLG',
+    semiScoreHome: 2,
+    semiScoreAway: 1,
+    finalOpponentClubId: sf2a.winnerClubId,
+    finalScoreHome: 3,
+    finalScoreAway: 1,
+    playerStatus: 'completed',
+  });
+  assert.equal(wonFinal.champion, 'EDG');
+  assert.equal(wonFinal.matches[2]?.scoreA, 3);
+  assert.equal(wonFinal.matches[2]?.scoreB, 1);
+
+  // Completed (player lost semifinal -> AI-vs-AI BO5 final)
+  const lostSemi = buildStageBracketSummary({
+    seed: 'bracket-seed',
+    stageIndex: 1,
+    playerClubId: 'EDG',
+    semiOpponentClubId: 'PRX',
+    semiScoreHome: 1,
+    semiScoreAway: 2,
+    playerStatus: 'completed',
+  });
+  assert.equal(lostSemi.isInternational, true);
+  assert.equal(lostSemi.matches[2]?.isPlayerMatch, false);
+  assert.equal(lostSemi.matches[2]?.teamA, 'PRX');
+  assert.ok(lostSemi.matches[2]?.scoreA === 3 || lostSemi.matches[2]?.scoreB === 3);
+  assert.ok(lostSemi.champion === lostSemi.matches[2]?.teamA || lostSemi.champion === lostSemi.matches[2]?.teamB);
+});
+
+test('buildCnLeagueStandings returns 12 properly sorted CN clubs and honors player results', () => {
+  const playerResults = [
+    { stageIndex: 0, rank: 1, pointsGain: 6, championClubId: 'EDG' },
+    { stageIndex: 1, rank: 2, pointsGain: 4 },
+    { stageIndex: 2, rank: 1, pointsGain: 6, championClubId: 'EDG' },
+  ];
+  const standingsA = buildCnLeagueStandings('standings-seed', 'EDG', playerResults, 3);
+  const standingsB = buildCnLeagueStandings('standings-seed', 'EDG', playerResults, 3);
+  assert.deepEqual(standingsA, standingsB);
+  assert.equal(standingsA.length, 12);
+
+  const playerEntry = standingsA.find((e) => e.clubId === 'EDG');
+  assert.ok(playerEntry);
+  assert.equal(playerEntry.isPlayer, true);
+  assert.equal(playerEntry.points, 16);
+  assert.equal(playerEntry.titles, 2);
+  assert.equal(playerEntry.bestRank, 1);
+  assert.equal(standingsA.filter((e) => e.isPlayer).length, 1);
+
+  // Verify sorting invariant: points DESC, titles DESC, bestRank ASC
+  for (let i = 1; i < standingsA.length; i++) {
+    const prev = standingsA[i - 1]!;
+    const curr = standingsA[i]!;
+    assert.ok(
+      prev.points > curr.points ||
+        (prev.points === curr.points && prev.titles > curr.titles) ||
+        (prev.points === curr.points && prev.titles === curr.titles && (prev.bestRank ?? 999) <= (curr.bestRank ?? 999)),
+      `Standings out of order at index ${i}: ${JSON.stringify(prev)} vs ${JSON.stringify(curr)}`
+    );
+  }
+});
+
+test('buildOpponentScouting respects revealedMapCount, revealStarCondition, and TACTIC_MATRIX counters', () => {
+  const edg = buildAiTeamRoster('scout-seed', 'EDG', 'CN');
+  // Force deterministic tactic priorities: attack[0] = 0 (爆弹强攻), defense[0] = 0 (前压争夺)
+  edg.tacticPriorities = { attack: [0, 4, 1, 3, 2], defense: [0, 3, 2, 1, 4] };
+  const activeMaps: MapId[] = ['ascent', 'sunset', 'split', 'haven', 'lotus', 'breeze', 'fracture'];
+
+  const basic = buildOpponentScouting(edg, activeMaps, {
+    roundLabel: '半决赛 BO3',
+    bestOf: 3,
+    revealedMapCount: 2,
+    revealStarCondition: false,
+  });
+  assert.equal(basic.clubId, 'EDG');
+  assert.equal(basic.strongMaps.length, 2);
+  assert.ok(basic.strongMaps[0]!.score >= basic.strongMaps[1]!.score);
+  assert.ok(basic.weakMap !== null);
+  assert.ok(basic.weakMap.score <= basic.strongMaps[1]!.score);
+  assert.equal(basic.starPlayers.length, 2);
+  assert.ok(basic.starPlayers.every((sp) => sp.traitConditionHint === null));
+  assert.equal(basic.favoriteAttackTactic, '爆弹强攻');
+  assert.equal(basic.favoriteDefenseTactic, '前压争夺');
+  // TACTIC_MATRIX: defense index 2 (诱敌设伏) beats attack 0 (爆弹强攻) by +3; attack index 0 (爆弹强攻) beats defense 0 (前压争夺) by +3
+  assert.ok(basic.counterAttackHint.includes('诱敌设伏'));
+  assert.ok(basic.counterDefenseHint.includes('爆弹强攻'));
+
+  const prestige = buildOpponentScouting(edg, activeMaps, {
+    roundLabel: '总决赛 BO5',
+    bestOf: 5,
+    revealedMapCount: 3,
+    revealStarCondition: true,
+  });
+  assert.equal(prestige.strongMaps.length, 3);
+  assert.equal(prestige.bestOf, 5);
+  assert.ok(
+    prestige.starPlayers.some((sp) => sp.traitOrMoment !== null && typeof sp.traitConditionHint === 'string' && sp.traitConditionHint.length > 0),
+    `Expected revealed star condition hint for EDG stars, got ${JSON.stringify(prestige.starPlayers)}`
+  );
+});
+
+test('unified pack system enforces Elite Imports (0% Bronze overseas) and 73-80 starter sweet spot', () => {
+  const bestMeans: number[] = [];
+  let importTotal = 0;
+  let importBronze = 0;
+  let importGoldPlus = 0;
+
+  for (let i = 0; i < 80; i++) {
+    const packs = generateStarterThreePacks(`elite-imp-${i}`);
+    let bestPackMean = 0;
+    for (const p of packs) {
+      assert.equal(p.cards.length, 8, 'Unified starter pack should contain 8 cards');
+      assert.ok(p.goldCount + p.diamondCount >= 1, 'Every starter pack guarantees at least 1 Gold/Diamond centerpiece');
+      assert.ok(p.goldCount + p.diamondCount <= 2, 'Starter pack soft cap prevents early bloat');
+      assert.ok(p.highestTier === '钻' || p.highestTier === '金', `Expected highestTier 金/钻, got ${p.highestTier}`);
+
+      for (const c of p.cards) {
+        if (isImportRegion(c.region)) {
+          importTotal++;
+          if (c.tier === '铜') importBronze++;
+          if (c.tier === '金' || c.tier === '钻') importGoldPlus++;
+        }
+      }
+
+      const recCards = p.recommendedLineupIds.map((id) => p.cards.find((c) => c.cardId === id)!);
+      const mean = recCards.reduce((s, c) => s + 0.42 * c.AIM + 0.30 * c.SYN + 0.28 * c.SEN, 0) / 5;
+      if (mean > bestPackMean) bestPackMean = mean;
+    }
+    bestMeans.push(bestPackMean);
+  }
+
+  bestMeans.sort((a, b) => a - b);
+  const p50 = bestMeans[Math.floor(bestMeans.length * 0.5)]!;
+  assert.equal(importBronze, 0, 'Overseas import slots must NEVER roll Bronze cards');
+  assert.ok(importTotal > 0 && importGoldPlus / importTotal >= 0.25, 'Overseas imports should carry strong Gold/Diamond share');
+  assert.ok(p50 >= 73.0 && p50 <= 80.0, `Starter P50 mean (${p50.toFixed(1)}) should sit in 73-80 sweet spot`);
+
+  // Also verify enhanced & summit packs maintain 0% Bronze overseas + maxSwaps=2
+  for (let i = 0; i < 30; i++) {
+    const enh = generateGlobalMixPack(`enh-${i}`, 'enhanced', i);
+    const sum = generateGlobalMixPack(`sum-${i}`, 'summit', i);
+    assert.equal(enh.cards.length, 8);
+    assert.equal(enh.maxSwaps, 2);
+    assert.equal(sum.cards.length, 8);
+    assert.equal(sum.maxSwaps, 2);
+    assert.ok(enh.cards.every((c) => !isImportRegion(c.region) || c.tier !== '铜'));
+    assert.ok(sum.cards.every((c) => c.tier !== '铜'), 'Summit pack must contain 0 Bronze cards');
+  }
+});
+
+test('scout mini-pack generates 3 unique cards, excludes current roster, and respects role/import focus', () => {
+  const starter = generateStarterThreePacks('scout-focus-seed')[0]!;
+  const roster = starter.recommendedLineupIds.map((id) => starter.cards.find((c) => c.cardId === id)!);
+  const exclude = new Set(roster.map((c) => c.playerId));
+
+  const ctrlPack = generateScoutMiniPack('scout-focus-seed', 0, 'controller', exclude);
+  assert.equal(ctrlPack.kind, 'scout');
+  assert.equal(ctrlPack.cards.length, 3);
+  assert.equal(ctrlPack.maxSwaps, 1);
+  assert.equal(ctrlPack.focus, 'controller');
+  assert.ok(ctrlPack.cards.every((c) => !exclude.has(c.playerId)), 'Scout pack must exclude current roster players');
+  assert.ok(
+    ctrlPack.cards.filter((c) => c.agents.some((a) => getAgentRole(a) === 'controller')).length >= 2,
+    'Controller focus should match at least 2 of 3 scout slots'
+  );
+
+  const impPack = generateScoutMiniPack('scout-focus-seed', 2, 'import', exclude);
+  assert.equal(impPack.cards.length, 3);
+  assert.ok(impPack.importCount >= 2, 'Import focus should heavily favor overseas stars');
+  assert.ok(impPack.cards.every((c) => !isImportRegion(c.region) || c.tier !== '铜'), 'Overseas scout cards must never be Bronze');
 });

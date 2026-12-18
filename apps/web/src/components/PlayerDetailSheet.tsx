@@ -1,10 +1,51 @@
 import { applyImageFallback, cardPortraitUrl, PORTRAIT_FALLBACK_DATA_URI } from '../api';
-import type { PlayerCard } from '../types';
+import { DIAMOND_MOMENT_RULES, GOLD_TRAIT_RULES, type PlayerCard } from '../types';
 import { BottomSheet } from './BottomSheet';
+
+const GOLD_TRAIT_CONDITION_LABELS: Record<string, string> = {
+  opening: '首杀对枪',
+  rush: '爆弹强攻',
+  multikill: '单局多杀',
+  'match-point': '赛点关键局',
+  clutch: '残局以少打多',
+  combo: '道具协同配合',
+  trade: '跟枪补杀',
+  'loss-streak': '连败止血局',
+  ambush: '绕后设伏',
+  defense: '防守阵地战',
+  information: '控图信息战',
+};
+
+function formatGoldTraitDescription(traitName: string): string {
+  const rule = GOLD_TRAIT_RULES[traitName];
+  if (!rule) return '满足局内特定战术节点时自动激活属性增益。';
+  const conditionText = GOLD_TRAIT_CONDITION_LABELS[rule.condition] ?? rule.condition;
+  const buffs: string[] = [];
+  if (rule.buff.aim) buffs.push(`枪法 +${rule.buff.aim}`);
+  if (rule.buff.syn) buffs.push(`协同 +${rule.buff.syn}`);
+  if (rule.buff.sen) buffs.push(`意识 +${rule.buff.sen}`);
+  return `触发条件：${conditionText} · 增益：${buffs.length > 0 ? buffs.join('、') : '核心战力强化'}`;
+}
+
+function findDiamondMomentRule(card: PlayerCard) {
+  if (!card.moment && card.tier !== '钻') return null;
+  const cutText = String(card.cut ?? '');
+  return (
+    DIAMOND_MOMENT_RULES.find(
+      (r) =>
+        (card.moment && r.moment === card.moment) ||
+        (r.name.toLowerCase() === card.name.toLowerCase() &&
+          (r.cut === card.cut || (cutText.length > 0 && cutText.includes(r.cut))))
+    ) ??
+    DIAMOND_MOMENT_RULES.find((r) => r.name.toLowerCase() === card.name.toLowerCase()) ??
+    null
+  );
+}
 
 interface PlayerDetailSheetProps {
   card: PlayerCard;
   selected?: boolean;
+  statusLabel?: string;
   seasonalBuff?: { aimBonus: number; synBonus: number; senBonus: number; extraAgents: string[] };
   primaryActionLabel?: string;
   primaryActionDisabled?: boolean;
@@ -16,6 +57,7 @@ interface PlayerDetailSheetProps {
 export function PlayerDetailSheet({
   card,
   selected,
+  statusLabel,
   seasonalBuff,
   primaryActionLabel,
   primaryActionDisabled,
@@ -30,6 +72,10 @@ export function PlayerDetailSheet({
   ];
 
   const extraAgents = seasonalBuff?.extraAgents ?? [];
+  const resolvedStatusLabel = statusLabel ?? (selected ? '当前已选' : null);
+  const momentRule = findDiamondMomentRule(card);
+  const resolvedTraitName = card.trait ?? momentRule?.trait ?? null;
+  const hasGoldTrait = Boolean(resolvedTraitName && GOLD_TRAIT_RULES[resolvedTraitName]);
 
   const headerSlot = (
     <div className="row" style={{ gap: 10, flexWrap: 'nowrap', minWidth: 0 }}>
@@ -68,7 +114,7 @@ export function PlayerDetailSheet({
           <span className={`badge ${card.region !== 'CN' ? 'badge-amber' : ''}`}>
             {card.region !== 'CN' ? `${card.region} 外援` : 'CN 本土'} · {card.team}
           </span>
-          {selected && <span className="badge badge-blue">当前已选</span>}
+          {resolvedStatusLabel && <span className="badge badge-blue">{resolvedStatusLabel}</span>}
         </div>
       </div>
     </div>
@@ -114,10 +160,24 @@ export function PlayerDetailSheet({
       </div>
 
       {/* Special Card Effect */}
-      {(card.moment || card.trait) && (
-        <div className={`attribution-banner ${card.tier === '钻' ? 'blue' : 'amber'}`}>
-          <strong>{card.moment ? `★ 钻卡明星时刻 · ${card.moment}` : `◆ 金卡专属特性 · ${card.trait}`}</strong>
-          <span>{card.moment ? '在关键对抗节点触发专属空间加成，放大局内上限。' : '满足特定局内条件时自动激活增益。'}</span>
+      {(card.moment || momentRule || resolvedTraitName) && (
+        <div className="stack" style={{ gap: 6 }}>
+          {(card.moment || momentRule) && (
+            <div className="attribution-banner blue">
+              <strong>★ 钻卡明星时刻 · {card.moment ?? momentRule?.moment}</strong>
+              <span>
+                {momentRule?.description ?? '在关键对抗节点触发专属空间加成，放大局内上限。'}
+              </span>
+            </div>
+          )}
+          {resolvedTraitName && (hasGoldTrait || !card.moment) && (
+            <div className="attribution-banner amber">
+              <strong>
+                {card.tier === '钻' ? `◆ 附带专属特性 · ${resolvedTraitName}` : `◆ 金卡专属特性 · ${resolvedTraitName}`}
+              </strong>
+              <span>{formatGoldTraitDescription(resolvedTraitName)}</span>
+            </div>
+          )}
         </div>
       )}
 

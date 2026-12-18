@@ -1,7 +1,8 @@
 import { ActiveSquadView } from '../components/roster/ActiveSquadView';
+import { ScoutPackView } from '../components/roster/ScoutPackView';
 import { StarterDraftView } from '../components/roster/StarterDraftView';
 import { TransferWindowView } from '../components/roster/TransferWindowView';
-import type { SeasonView } from '../types';
+import type { ScoutFocus, SeasonView } from '../types';
 
 interface RosterWorkbenchProps {
   season: SeasonView;
@@ -9,6 +10,9 @@ interface RosterWorkbenchProps {
   onSaveDraft: (packIndex: number, cardIds: string[]) => Promise<void>;
   onConfirmStarter: (packIndex: number, cardIds: string[]) => Promise<void>;
   onConfirmTransfer: (cardIds: string[]) => Promise<void>;
+  onRerollTransfer: () => Promise<void>;
+  onOpenScout: (focus: ScoutFocus) => Promise<void>;
+  onResolveScout: (payload: { cardIds?: string[]; skip?: boolean }) => Promise<void>;
   onNotify: (msg: string) => void;
 }
 
@@ -18,6 +22,9 @@ export function RosterWorkbench({
   onSaveDraft,
   onConfirmStarter,
   onConfirmTransfer,
+  onRerollTransfer,
+  onOpenScout,
+  onResolveScout,
   onNotify,
 }: RosterWorkbenchProps) {
   if (season.status === 'drafting' && season.starterPacks) {
@@ -40,6 +47,19 @@ export function RosterWorkbench({
         pack={season.reinforcePack}
         busy={busy}
         onConfirmTransfer={onConfirmTransfer}
+        onRerollTransfer={onRerollTransfer}
+      />
+    );
+  }
+
+  if (season.pendingScoutPack) {
+    return (
+      <ScoutPackView
+        season={season}
+        pendingScout={season.pendingScoutPack}
+        busy={busy}
+        onOpenScout={onOpenScout}
+        onResolveScout={onResolveScout}
       />
     );
   }

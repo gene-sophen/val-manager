@@ -1,4 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
+import { applyImageFallback, CLUB_LOGO_FALLBACK_DATA_URI, clubLogoUrl } from '../api';
+import { sfx } from '../audio/sfx';
 import { PlayerCardView } from '../components/PlayerCard';
 import { PlayerDetailSheet } from '../components/PlayerDetailSheet';
 import type { CardTier, CareerProfile, CatalogResponse, PlayerCard, Region } from '../types';
@@ -9,6 +11,7 @@ interface AlbumViewProps {
 }
 
 const PAGE_SIZE = 60;
+const INITIAL_HONORS_COUNT = 6;
 
 export function AlbumView({ catalog, career }: AlbumViewProps) {
   const [regionFilter, setRegionFilter] = useState<'ALL' | Region>('ALL');
@@ -16,9 +19,13 @@ export function AlbumView({ catalog, career }: AlbumViewProps) {
   const [onlyUnlocked, setOnlyUnlocked] = useState(false);
   const [query, setQuery] = useState('');
   const [visibleCount, setVisibleCount] = useState<number>(PAGE_SIZE);
+  const [showAllHonors, setShowAllHonors] = useState(false);
   const [detailCard, setDetailCard] = useState<PlayerCard | null>(null);
 
   const unlockedSet = useMemo(() => new Set(career.unlockedCardIds), [career.unlockedCardIds]);
+  const sortedHonors = useMemo(() => [...career.honorRecords].reverse(), [career.honorRecords]);
+  const visibleHonors = showAllHonors ? sortedHonors : sortedHonors.slice(0, INITIAL_HONORS_COUNT);
+  const sortedHistory = useMemo(() => [...career.seasonHistory].reverse(), [career.seasonHistory]);
 
   useEffect(() => {
     setVisibleCount(PAGE_SIZE);
@@ -39,27 +46,53 @@ export function AlbumView({ catalog, career }: AlbumViewProps) {
   return (
     <div className="stack">
       <section className="card stack" style={{ gap: 10 }}>
-        <div className="row-between" style={{ gap: 6 }}>
+        <div className="row-between" style={{ gap: 8 }}>
           <div>
             <strong style={{ fontSize: 16 }}>图鉴与荣誉</strong>
             <div style={{ fontSize: 12, color: 'var(--ink-muted)' }} className="num">
               收集 {unlockedSet.size}/{catalog.cards.length} · {career.seasonHistory.length} 赛年 · {career.honorRecords.length} 荣誉
             </div>
           </div>
-          <div className="row num" style={{ gap: 4 }}>
-            <span className="badge badge-blue">战 {Math.round(career.coach.战术)}</span>
-            <span className="badge badge-blue">临 {Math.round(career.coach.临场)}</span>
-            <span className="badge badge-amber">望 {Math.round(career.coach.声望)}</span>
+          <div className="row num" style={{ gap: 6 }}>
+            <span className="badge badge-blue">战术 {Math.round(career.coach.战术)}</span>
+            <span className="badge badge-blue">临场 {Math.round(career.coach.临场)}</span>
+            <span className="badge">声望 {Math.round(career.coach.声望)}</span>
           </div>
         </div>
 
-        {career.honorRecords.length > 0 && (
-          <div className="row" style={{ gap: 5 }}>
-            {career.honorRecords.slice(0, 6).map((h, i) => (
-              <span key={i} className="badge badge-amber">
-                {h.year} {h.stageName} #{h.rank}
+        {sortedHonors.length > 0 && (
+          <div className="card-subtle stack" style={{ gap: 8 }}>
+            <div className="row-between">
+              <strong style={{ fontSize: 13 }}>生涯荣誉纪录</strong>
+              <span className="num" style={{ fontSize: 12, color: 'var(--ink-muted)' }}>
+                最新在前 · 共 {sortedHonors.length} 项
               </span>
-            ))}
+            </div>
+            <div className="row" style={{ gap: 6 }}>
+              {visibleHonors.map((h, i) => (
+                <span
+                  key={`${h.year}-${h.stageIndex}-${h.rank}-${i}`}
+                  className={`badge num ${h.rank === 1 ? 'badge-amber' : 'badge-blue'}`}
+                >
+                  {h.year} {h.stageName} 第 {h.rank} 名
+                </span>
+              ))}
+            </div>
+            {sortedHonors.length > INITIAL_HONORS_COUNT && (
+              <div>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ minHeight: 30, padding: '0 10px', fontSize: 12 }}
+                  onClick={() => {
+                    sfx.playUiTap();
+                    setShowAllHonors((v) => !v);
+                  }}
+                >
+                  {showAllHonors ? '收起荣誉列表' : `展开全部 ${sortedHonors.length} 项荣誉`}
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -100,9 +133,13 @@ export function AlbumView({ catalog, career }: AlbumViewProps) {
           <button
             type="button"
             className={`btn btn-sm ${onlyUnlocked ? 'btn-primary' : ''}`}
-            onClick={() => setOnlyUnlocked((v) => !v)}
+            aria-pressed={onlyUnlocked}
+            onClick={() => {
+              sfx.playUiTap();
+              setOnlyUnlocked((v) => !v);
+            }}
           >
-            {onlyUnlocked ? '已收' : '全部'}
+            {onlyUnlocked ? '仅看已收' : '全部卡牌'}
           </button>
         </div>
 
@@ -116,6 +153,7 @@ export function AlbumView({ catalog, career }: AlbumViewProps) {
               className="btn btn-sm"
               style={{ minHeight: 28, padding: '0 8px', fontSize: 12 }}
               onClick={() => {
+                sfx.playUiTap();
                 setQuery('');
                 setRegionFilter('ALL');
                 setTierFilter('ALL');
@@ -128,13 +166,16 @@ export function AlbumView({ catalog, career }: AlbumViewProps) {
         </div>
 
         {shownCards.length > 0 ? (
-          <div className="card-grid-compact-5">
+          <div className="card-grid-browse-3">
             {shownCards.map((card) => (
               <PlayerCardView
                 key={card.cardId}
                 card={card}
                 dimmed={!unlockedSet.has(card.cardId)}
-                onClick={() => setDetailCard(card)}
+                onClick={() => {
+                  sfx.playUiTap();
+                  setDetailCard(card);
+                }}
               />
             ))}
           </div>
@@ -164,10 +205,60 @@ export function AlbumView({ catalog, career }: AlbumViewProps) {
         )}
       </section>
 
+      {/* Historical Career Season Ledger */}
+      <section className="card stack" style={{ gap: 10 }}>
+        <div className="row-between">
+          <strong style={{ fontSize: 15 }}>历史赛年履历</strong>
+          <span className="badge num">共 {sortedHistory.length} 赛年</span>
+        </div>
+
+        {sortedHistory.length > 0 ? (
+          <div className="stack" style={{ gap: 6 }}>
+            {sortedHistory.map((h, i) => (
+              <div
+                key={`${h.year}-${h.clubId}-${i}`}
+                className="card-subtle row-between"
+                style={{ padding: '8px 10px', gap: 8 }}
+              >
+                <div className="row" style={{ gap: 8, flexWrap: 'nowrap', minWidth: 0 }}>
+                  <img
+                    src={clubLogoUrl(h.clubId)}
+                    alt={h.clubId}
+                    style={{ width: 28, height: 28, objectFit: 'contain', flexShrink: 0 }}
+                    onError={applyImageFallback(CLUB_LOGO_FALLBACK_DATA_URI)}
+                  />
+                  <div style={{ minWidth: 0 }}>
+                    <div className="row" style={{ gap: 6 }}>
+                      <strong className="num" style={{ fontSize: 14 }}>
+                        {h.year} 赛年 · {h.clubId}
+                      </strong>
+                      <span className={`badge ${h.status === 'completed' ? 'badge-green' : ''}`}>
+                        {h.status === 'completed' ? '已完赛' : '已归档'}
+                      </span>
+                    </div>
+                    <div className="num" style={{ fontSize: 12, color: 'var(--ink-muted)', fontWeight: 700 }}>
+                      完赛 {h.stagesCompleted} 站 · 最佳 {h.bestRank !== null ? `第 ${h.bestRank} 名` : '—'}
+                    </div>
+                  </div>
+                </div>
+                <span className="badge badge-blue num" style={{ flexShrink: 0 }}>
+                  {h.championshipPoints} 积分
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <div style={{ textAlign: 'center', padding: '14px 0', color: 'var(--ink-muted)', fontSize: 13 }}>
+            暂未归档赛年记录，完成或归档赛年后将自动收录于此。
+          </div>
+        )}
+      </section>
+
       {detailCard && (
         <PlayerDetailSheet
           card={detailCard}
           selected={unlockedSet.has(detailCard.cardId)}
+          statusLabel={unlockedSet.has(detailCard.cardId) ? '已收录' : '未收录'}
           onClose={() => setDetailCard(null)}
         />
       )}

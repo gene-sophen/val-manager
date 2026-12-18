@@ -329,7 +329,9 @@ export function buildMapReview(
     }))
     .sort((a, b) => b.acs - a.acs || b.kills - a.kills || b.adr - a.adr);
 
-  const mvpPlayerId = playerStats[0]?.playerId ?? null;
+  const mvp = playerStats[0] ?? null;
+  const mvpPlayerId = mvp?.playerId ?? null;
+  const mvpSide = mvp ? mvp.side : null;
 
   const tacticStats: TacticalMatchupStat[] = [...tacticMap.values()]
     .map((e) => {
@@ -407,5 +409,6 @@ export function buildMapReview(
     attributions: allAttributions,
     playerStats,
     mvpPlayerId,
+    mvpSide,
   };
 }

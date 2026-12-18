@@ -2,18 +2,24 @@ import {
   createRng,
   getAgentRole,
   GLOBAL_PACK_WEIGHTS,
+  IMPORT_PACK_TIER_ODDS,
+  IMPORT_SILVER_POWER_FLOOR,
   isImportRegion,
   loadGlobalCatalog,
   MAX_IMPORTS,
+  PACK_CARD_COUNTS,
+  PACK_MAX_SWAPS,
   PACK_TIER_ODDS,
   ROSTER_SIZE,
   type AgentRole,
   type CardTier,
   type GlobalCatalog,
+  type PackKind,
   type PlayerCard,
+  type ScoutFocus,
 } from '@val-manager/shared';
 
-export type PackKind = 'starter' | 'enhanced' | 'summit';
+export type { PackKind, ScoutFocus };
 
 export interface GeneratedPack {
   packIndex: number;
@@ -23,7 +29,17 @@ export interface GeneratedPack {
   importCount: number;
   diamondCount: number;
   goldCount: number;
+  highestTier: CardTier;
+  maxSwaps?: number;
+  focus?: ScoutFocus;
   recommendedLineupIds: string[];
+}
+
+export interface PendingScoutPack {
+  stageIndex: number;
+  stageName: string;
+  focus: ScoutFocus | null;
+  pack: GeneratedPack | null;
 }
 
 export interface RosterValidationResult {
@@ -37,8 +53,27 @@ export interface RosterValidationResult {
   sameTeamPairs: number;
 }
 
+export interface GeneratePackOptions {
+  catalog?: GlobalCatalog;
+  excludePlayerIds?: ReadonlySet<string>;
+  focus?: ScoutFocus;
+  stageIndex?: number;
+  rerollCount?: number;
+}
+
 const TIERS: readonly CardTier[] = ['钻', '金', '银', '铜'];
 const CORE_ROLES: readonly AgentRole[] = ['duelist', 'controller', 'initiator', 'sentinel'];
+
+function cardThreeDimMean(p: PlayerCard): number {
+  return 0.42 * p.AIM + 0.30 * p.SYN + 0.28 * p.SEN;
+}
+
+function resolveHighestTier(cards: readonly PlayerCard[]): CardTier {
+  if (cards.some((c) => c.tier === '钻')) return '钻';
+  if (cards.some((c) => c.tier === '金')) return '金';
+  if (cards.some((c) => c.tier === '银')) return '银';
+  return '铜';
+}
 
 /**
  * Exact bipartite matching between players and the 4 core roles.
@@ -50,7 +85,6 @@ export function computeBipartiteRoleCoverage(players: readonly PlayerCard[]): {
   missingRoles: AgentRole[];
 } {
   const playerRoles = players.map((p) => new Set(p.agents.map((a) => getAgentRole(a))));
-  // Augmenting-path maximum matching from CORE_ROLES (size 4) -> players (size <= 5)
   const roleToPlayer = new Map<AgentRole, number>();
   const playerToRole = new Map<number, AgentRole>();
 
@@ -77,83 +111,258 @@ export function computeBipartiteRoleCoverage(players: readonly PlayerCard[]): {
   return { coveredRoles, missingRoles };
 }
 
-function drawSingleCard(
+function isEliteImportCandidate(card: PlayerCard): boolean {
+  if (!isImportRegion(card.region)) return true;
+  if (card.tier === '铜') return false;
+  if (card.tier === '银') return cardThreeDimMean(card) >= IMPORT_SILVER_POWER_FLOOR;
+  return true;
+}
+
+function matchesFocus(card: PlayerCard, focus: ScoutFocus | undefined): boolean {
+  if (!focus || focus === 'any') return true;
+  if (focus === 'import') return isImportRegion(card.region);
+  return card.agents.some((a) => getAgentRole(a) === focus);
+}
+
+interface PackBounds {
+  size: number;
+  importRate: number;
+  minGoldPlus: number;
+  maxGoldPlus: number;
+  maxDiamond: number;
+  minSilverPlus: number;
+}
+
+function resolvePackBounds(
+  kind: PackKind,
+  rng: ReturnType<typeof createRng>,
+  focus?: ScoutFocus,
+  stageIndex = 0
+): PackBounds {
+  if (kind === 'starter') {
+    // Unified 8-card starter pack: guaranteed 1 centerpiece Gold/Diamond, 25% lucky double-Gold+ roll,
+    // >= 5 Silver+ so zero trash-Bronze starts while staying in the 74-78 sweet spot!
+    return {
+      size: PACK_CARD_COUNTS.starter,
+      importRate: GLOBAL_PACK_WEIGHTS.IMPORT,
+      minGoldPlus: 1,
+      maxGoldPlus: rng.next() < 0.25 ? 2 : 1,
+      maxDiamond: 1,
+      minSilverPlus: 5,
+    };
+  }
+  if (kind === 'scout') {
+    const lateStage = stageIndex >= 4;
+    return {
+      size: PACK_CARD_COUNTS.scout,
+      importRate: focus === 'import' ? 0.85 : lateStage ? 0.28 : 0.24,
+      minGoldPlus: 0,
+      maxGoldPlus: 1,
+      maxDiamond: 1,
+      minSilverPlus: lateStage ? 3 : 2,
+    };
+  }
+  if (kind === 'enhanced') {
+    return {
+      size: PACK_CARD_COUNTS.enhanced,
+      importRate: 0.28,
+      minGoldPlus: 1,
+      maxGoldPlus: 1,
+      maxDiamond: 1,
+      minSilverPlus: 6,
+    };
+  }
+  // summit
+  return {
+    size: PACK_CARD_COUNTS.summit,
+    importRate: 0.30,
+    minGoldPlus: 1,
+    maxGoldPlus: 2,
+    maxDiamond: 1,
+    minSilverPlus: PACK_CARD_COUNTS.summit,
+  };
+}
+
+function getEffectiveTierOdds(kind: PackKind, wantImport: boolean, stageIndex = 0): Record<CardTier, number> {
+  if (wantImport) {
+    const base = { ...IMPORT_PACK_TIER_ODDS[kind] };
+    if (kind === 'scout' && stageIndex >= 4) {
+      base['钻'] = 0.12;
+      base['金'] = 0.48;
+      base['银'] = 0.40;
+      base['铜'] = 0;
+    }
+    return base;
+  }
+  const base = { ...PACK_TIER_ODDS[kind] };
+  if (kind === 'scout') {
+    if (stageIndex <= 0) {
+      return { 钻: 0.01, 金: 0.08, 银: 0.71, 铜: 0.20 };
+    }
+    if (stageIndex >= 4) {
+      return { 钻: 0.03, 金: 0.12, 银: 0.85, 铜: 0.0 };
+    }
+  }
+  return base;
+}
+
+function drawControlledCard(
   pool: readonly PlayerCard[],
   usedCardIds: Set<string>,
+  usedPlayerIds: Set<string>,
   tierOdds: Record<CardTier, number>,
   wantImport: boolean,
-  rng: ReturnType<typeof createRng>
+  rng: ReturnType<typeof createRng>,
+  focus?: ScoutFocus
 ): PlayerCard {
-  const weights = TIERS.map((t) => tierOdds[t]);
-  const chosenTier = rng.weightedPick(TIERS, weights);
+  const weights = TIERS.map((t) => Math.max(0, tierOdds[t] ?? 0));
+  const sumW = weights.reduce((a, b) => a + b, 0);
+  const chosenTier: CardTier = sumW > 0 ? rng.weightedPick(TIERS, weights) : '银';
 
-  const filterPool = (tier: CardTier | null, isImport: boolean | null) =>
+  const query = (
+    tier: CardTier | null,
+    isImport: boolean | null,
+    enforceEliteImport: boolean,
+    enforceFocus: boolean,
+    enforceDistinctPlayer: boolean
+  ) =>
     pool.filter(
       (c) =>
         !usedCardIds.has(c.cardId) &&
+        (!enforceDistinctPlayer || !usedPlayerIds.has(c.playerId)) &&
         (tier === null || c.tier === tier) &&
-        (isImport === null || isImportRegion(c.region) === isImport)
+        (isImport === null || isImportRegion(c.region) === isImport) &&
+        (!enforceEliteImport || !isImportRegion(c.region) || isEliteImportCandidate(c)) &&
+        (!enforceFocus || matchesFocus(c, focus))
     );
 
-  // Try exact (tier + region preference), then relax tier within region, then relax region
-  let candidates = filterPool(chosenTier, wantImport);
-  if (!candidates.length) candidates = filterPool(null, wantImport);
-  if (!candidates.length) candidates = filterPool(chosenTier, null);
-  if (!candidates.length) candidates = filterPool(null, null);
-  if (!candidates.length) throw new Error('卡池耗尽，无法生成卡包');
+  // Strict preference ladder: exact tier + region + elite import + focus -> relax gracefully while NEVER breaking 0-Bronze imports
+  const attempts: Array<() => PlayerCard[]> = [
+    () => query(chosenTier, wantImport, true, true, true),
+    () => query(chosenTier, wantImport, true, false, true),
+    () => query(wantImport ? '银' : null, wantImport, true, true, true),
+    () => query(null, wantImport, true, false, true),
+    () => query(null, wantImport, false, false, true).filter((c) => !isImportRegion(c.region) || c.tier !== '铜'),
+    () => query(chosenTier, null, true, false, true),
+    () => query(null, null, true, false, true),
+    () => query(null, null, false, false, false),
+  ];
 
-  return rng.pick(candidates);
+  for (const fn of attempts) {
+    const candidates = fn();
+    if (candidates.length > 0) {
+      return rng.pick(candidates);
+    }
+  }
+  throw new Error('卡池耗尽，无法生成卡包');
 }
 
 /**
- * Generates a 10-card 2027 CN + Global mixed pool pack (~75% CN / ~25% Overseas).
- * Guarantees >= 5 distinct real players and >= 3 distinct CN players so a legal
- * 5-man roster (max 2 imports) is ALWAYS constructible from any starter pack.
+ * Unified 2027 VCT CN Pack Generator:
+ * - Free cross-club player mashups (no forced same-club cards)
+ * - Elite Import Pool ("洋爹外援池"): overseas draws NEVER roll Bronze and favor Gold/Diamond + upper Silver
+ * - Sweet-spot power guardrails (min/max Gold+ & Silver+ floors) preventing both trash starts and late-season bloat
  */
 export function generateGlobalMixPack(
   seed: string | number,
   kind: PackKind,
   packIndex = 0,
-  catalog: GlobalCatalog = loadGlobalCatalog()
+  catalogOrOpts: GlobalCatalog | GeneratePackOptions = {}
 ): GeneratedPack {
-  const rng = createRng(`${seed}:pack:${kind}:${packIndex}`);
-  const tierOdds = PACK_TIER_ODDS[kind];
+  const isCatalog = 'allCards' in catalogOrOpts;
+  const opts: GeneratePackOptions = isCatalog ? { catalog: catalogOrOpts } : catalogOrOpts;
+  const catalog = opts.catalog ?? loadGlobalCatalog();
+  const focus = opts.focus;
+  const stageIndex = opts.stageIndex ?? 0;
+  const rerollSuffix = opts.rerollCount ? `:r${opts.rerollCount}` : '';
+  const focusSuffix = focus && focus !== 'any' ? `:f:${focus}` : '';
+
+  const rng = createRng(`${seed}:pack:${kind}:${packIndex}${focusSuffix}${rerollSuffix}`);
+  const bounds = resolvePackBounds(kind, rng, focus, stageIndex);
   const cards: PlayerCard[] = [];
   const usedCardIds = new Set<string>();
+  const usedPlayerIds = new Set<string>(opts.excludePlayerIds ?? []);
 
-  for (let slot = 0; slot < 10; slot++) {
+  let goldPlusCount = 0;
+  let diamondCount = 0;
+  let silverPlusCount = 0;
+
+  for (let slot = 0; slot < bounds.size; slot++) {
+    const remainingSlots = bounds.size - slot;
     const distinctCnPlayers = new Set(cards.filter((c) => !isImportRegion(c.region)).map((c) => c.playerId)).size;
-    const distinctAllPlayers = new Set(cards.map((c) => c.playerId)).size;
-    const remainingSlots = 10 - slot;
 
-    // Guarantee legal starter constraints in the final slots if needed
-    const mustPickCn = distinctCnPlayers + remainingSlots <= 3;
-    const mustPickNewPlayer = distinctAllPlayers + remainingSlots <= 5;
-    const wantImport = mustPickCn ? false : rng.next() < GLOBAL_PACK_WEIGHTS.IMPORT;
+    // Guarantee legal 5-man CN starter constraints (>= 3 CN players) in starter packs
+    const mustPickCn = kind === 'starter' && distinctCnPlayers + remainingSlots <= 3;
+    // Focus slot bias for scout mini-packs: slots 0 & 1 honor focus strongly
+    const applyFocusThisSlot = kind === 'scout' && focus && focus !== 'any' && (slot < 2 || focus === 'import');
+    const wantImport =
+      mustPickCn
+        ? false
+        : focus === 'import' && applyFocusThisSlot
+          ? true
+          : rng.next() < bounds.importRate;
 
-    let candidatePool = catalog.allCards;
-    if (mustPickCn || mustPickNewPlayer) {
-      const seenPlayers = new Set(cards.map((c) => c.playerId));
-      const fresh = candidatePool.filter(
-        (c) => !seenPlayers.has(c.playerId) && (!mustPickCn || !isImportRegion(c.region))
-      );
-      if (fresh.length) candidatePool = fresh;
+    const odds = getEffectiveTierOdds(kind, wantImport, stageIndex);
+
+    // Enforce anti-bloat ceilings
+    if (diamondCount >= bounds.maxDiamond) odds['钻'] = 0;
+    if (goldPlusCount >= bounds.maxGoldPlus) {
+      odds['钻'] = 0;
+      odds['金'] = 0;
     }
 
-    const picked = drawSingleCard(candidatePool, usedCardIds, tierOdds, wantImport, rng);
+    // Enforce anti-trash floors in remaining slots
+    if (goldPlusCount + remainingSlots <= bounds.minGoldPlus) {
+      odds['银'] = 0;
+      odds['铜'] = 0;
+      if (odds['钻'] + odds['金'] <= 0) {
+        odds['金'] = 1;
+      }
+    } else if (silverPlusCount + remainingSlots <= bounds.minSilverPlus) {
+      odds['铜'] = 0;
+    }
+
+    const picked = drawControlledCard(
+      catalog.allCards,
+      usedCardIds,
+      usedPlayerIds,
+      odds,
+      wantImport,
+      rng,
+      applyFocusThisSlot ? focus : undefined
+    );
     usedCardIds.add(picked.cardId);
+    usedPlayerIds.add(picked.playerId);
     cards.push(picked);
+
+    if (picked.tier === '钻') {
+      diamondCount++;
+      goldPlusCount++;
+      silverPlusCount++;
+    } else if (picked.tier === '金') {
+      goldPlusCount++;
+      silverPlusCount++;
+    } else if (picked.tier === '银') {
+      silverPlusCount++;
+    }
   }
 
-  const recommended = recommendBestLineup(cards);
+  // Shuffle display order slightly so guaranteed high-tier cards aren't always stuck in slot 7,
+  // while keeping deterministic seed reproducibility
+  const orderedCards = rng.shuffle(cards);
+  const recommended = orderedCards.length >= ROSTER_SIZE ? recommendBestLineup(orderedCards) : [];
+
   return {
     packIndex,
     kind,
-    cards,
-    cnCount: cards.filter((c) => !isImportRegion(c.region)).length,
-    importCount: cards.filter((c) => isImportRegion(c.region)).length,
-    diamondCount: cards.filter((c) => c.tier === '钻').length,
-    goldCount: cards.filter((c) => c.tier === '金').length,
+    cards: orderedCards,
+    cnCount: orderedCards.filter((c) => !isImportRegion(c.region)).length,
+    importCount: orderedCards.filter((c) => isImportRegion(c.region)).length,
+    diamondCount: orderedCards.filter((c) => c.tier === '钻').length,
+    goldCount: orderedCards.filter((c) => c.tier === '金').length,
+    highestTier: resolveHighestTier(orderedCards),
+    maxSwaps: kind === 'starter' ? undefined : PACK_MAX_SWAPS[kind],
+    focus,
     recommendedLineupIds: recommended.map((c) => c.cardId),
   };
 }
@@ -163,10 +372,25 @@ export function generateStarterThreePacks(
   catalog: GlobalCatalog = loadGlobalCatalog()
 ): [GeneratedPack, GeneratedPack, GeneratedPack] {
   return [
-    generateGlobalMixPack(seed, 'starter', 0, catalog),
-    generateGlobalMixPack(seed, 'starter', 1, catalog),
-    generateGlobalMixPack(seed, 'starter', 2, catalog),
+    generateGlobalMixPack(seed, 'starter', 0, { catalog }),
+    generateGlobalMixPack(seed, 'starter', 1, { catalog }),
+    generateGlobalMixPack(seed, 'starter', 2, { catalog }),
   ];
+}
+
+export function generateScoutMiniPack(
+  seed: string | number,
+  stageIndex: number,
+  focus: ScoutFocus = 'any',
+  excludePlayerIds?: ReadonlySet<string>,
+  catalog: GlobalCatalog = loadGlobalCatalog()
+): GeneratedPack {
+  return generateGlobalMixPack(`${seed}:scout:s${stageIndex}`, 'scout', stageIndex, {
+    catalog,
+    excludePlayerIds,
+    focus,
+    stageIndex,
+  });
 }
 
 /**
@@ -218,16 +442,14 @@ export function validateRoster(players: readonly PlayerCard[]): RosterValidation
 
 /**
  * Picks the strongest legal 5-man lineup (respecting <= 2 imports and unique playerId)
- * from a 10-card pack or combined transfer pool for the "一键推荐首发" action.
- * Uses bipartite role matching and bounds candidate pool size for fast search on large pools.
+ * from a pack or combined transfer pool for the "一键推荐首发" action.
  */
 export function recommendBestLineup(candidates: readonly PlayerCard[]): PlayerCard[] {
   if (candidates.length < ROSTER_SIZE) return candidates.slice();
 
   const cardPower = (p: PlayerCard) =>
-    0.42 * p.AIM + 0.30 * p.SYN + 0.28 * p.SEN + (p.tier === '钻' ? 3 : p.tier === '金' ? 1.5 : 0);
+    cardThreeDimMean(p) + (p.tier === '钻' ? 3 : p.tier === '金' ? 1.5 : 0);
 
-  // 1) Deduplicate by playerId keeping strongest card version per real player
   const bestByPlayer = new Map<string, PlayerCard>();
   for (const c of candidates) {
     const prev = bestByPlayer.get(c.playerId);
@@ -237,7 +459,6 @@ export function recommendBestLineup(candidates: readonly PlayerCard[]): PlayerCa
   }
   let pool = [...bestByPlayer.values()].sort((a, b) => cardPower(b) - cardPower(a));
 
-  // 2) Bound search space for large transfer pools (<= 18 curated top candidates across CN/Import & all 4 roles)
   if (pool.length > 18) {
     const keep = new Set<PlayerCard>();
     const cnTop = pool.filter((c) => !isImportRegion(c.region)).slice(0, 10);

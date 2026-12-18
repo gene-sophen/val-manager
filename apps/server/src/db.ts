@@ -44,6 +44,9 @@ export interface DbSeason {
   starter_packs_json: string;
   draft_lineups_by_pack_json: string;
   reinforce_pack_json: string | null;
+  scout_pack_json: string | null;
+  transfer_rerolls_left: number;
+  transfer_reroll_count: number;
   championship_points: number;
   stage_results_json: string;
   missed_masters_catchup: number;
@@ -152,6 +155,9 @@ CREATE TABLE IF NOT EXISTS seasons (
   starter_packs_json TEXT NOT NULL,
   draft_lineups_by_pack_json TEXT NOT NULL,
   reinforce_pack_json TEXT,
+  scout_pack_json TEXT,
+  transfer_rerolls_left INTEGER NOT NULL DEFAULT 0,
+  transfer_reroll_count INTEGER NOT NULL DEFAULT 0,
   championship_points INTEGER NOT NULL DEFAULT 0,
   stage_results_json TEXT NOT NULL,
   missed_masters_catchup INTEGER NOT NULL DEFAULT 0,
@@ -282,6 +288,9 @@ export class ServerDatabase {
     this.ensureColumn('match_rounds', 'event_count', 'INTEGER');
     this.ensureColumn('idempotency_keys', 'request_hash', 'TEXT');
     this.ensureColumn('idempotency_keys', 'status', "TEXT NOT NULL DEFAULT 'done'");
+    this.ensureColumn('seasons', 'scout_pack_json', 'TEXT');
+    this.ensureColumn('seasons', 'transfer_rerolls_left', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('seasons', 'transfer_reroll_count', 'INTEGER NOT NULL DEFAULT 0');
   }
 
   transaction<T>(fn: () => T): T {

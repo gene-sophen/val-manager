@@ -262,7 +262,7 @@ export function LiveSpectatorPane({
                     <span className="badge badge-blue">2D 实况中</span>
                   )}
                 </div>
-                {liveSnap?.caption && (
+                {!canvasVisible && liveSnap?.caption && (
                   <div style={{ fontSize: 12, color: 'var(--ink-secondary)', fontWeight: 700 }}>
                     {liveSnap.caption}
                   </div>

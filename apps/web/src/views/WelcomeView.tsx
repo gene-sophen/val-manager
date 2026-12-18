@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { applyImageFallback, CLUB_LOGO_FALLBACK_DATA_URI, clubLogoUrl } from '../api';
+import { sfx } from '../audio/sfx';
 import type { AuthUser, CatalogResponse } from '../types';
 
 interface WelcomeViewProps {
@@ -26,7 +27,9 @@ export function WelcomeView({ catalog, user, busy, onStartSeason, onLogin }: Wel
       <section className="card stack" style={{ gap: 10 }}>
         <div className="row-between" style={{ flexWrap: 'nowrap', gap: 8 }}>
           <div>
-            <h1 style={{ margin: 0, fontSize: 21, fontWeight: 900, letterSpacing: '-0.02em' }}>2027 VCT CN 主教练执教台</h1>
+            <h1 style={{ margin: 0, fontSize: 19, fontWeight: 900, letterSpacing: '-0.02em', whiteSpace: 'nowrap' }}>
+              2027 VCT CN 执教台
+            </h1>
             <div style={{ fontSize: 13, color: 'var(--ink-secondary)', marginTop: 2 }}>
               选定你的主队开启新赛年，全球混池建队（首发最多 2 名外援）
             </div>
@@ -70,7 +73,10 @@ export function WelcomeView({ catalog, user, busy, onStartSeason, onLogin }: Wel
               type="button"
               className={`club-tile-compact ${selectedClub === c.id ? 'selected' : ''}`}
               aria-pressed={selectedClub === c.id}
-              onClick={() => setSelectedClub(c.id)}
+              onClick={() => {
+                sfx.playUiTap();
+                setSelectedClub(c.id);
+              }}
             >
               <img
                 src={clubLogoUrl(c.id)}
@@ -78,7 +84,7 @@ export function WelcomeView({ catalog, user, busy, onStartSeason, onLogin }: Wel
                 onError={applyImageFallback(CLUB_LOGO_FALLBACK_DATA_URI)}
               />
               <strong>{c.name}</strong>
-              <span className="num">{c.bye ? `#${c.kickoffSeed} 轮空` : `#${c.kickoffSeed}`}</span>
+              <span className="num">{c.bye ? `#${c.kickoffSeed} 种子` : `#${c.kickoffSeed}`}</span>
             </button>
           ))}
         </div>
@@ -103,19 +109,51 @@ export function WelcomeView({ catalog, user, busy, onStartSeason, onLogin }: Wel
                   </div>
                 </div>
               </div>
-              <span className="badge badge-green num" style={{ flexShrink: 0 }}>
-                {selectedClubMeta.bye ? `#${selectedClubMeta.kickoffSeed} 轮空` : `#${selectedClubMeta.kickoffSeed} 种子`}
+              <span className="badge badge-blue num" style={{ flexShrink: 0 }}>
+                {selectedClubMeta.bye
+                  ? `启点赛前 4 种子 · #${selectedClubMeta.kickoffSeed}`
+                  : `#${selectedClubMeta.kickoffSeed} 种子`}
               </span>
+            </div>
+
+            <div className="club-narrative-strip">
+              <div className="club-narrative-row">
+                <span className="club-narrative-label">赛季目标</span>
+                <span className="club-narrative-val">
+                  {selectedClubMeta.boardGoal || '稳守 CN 联赛前列，全力冲击国际大师赛与全球冠军赛席位'}
+                </span>
+              </div>
+              <div className="club-narrative-row">
+                <span className="club-narrative-label">宿敌对手</span>
+                <div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>
+                  {selectedClubMeta.rivals && selectedClubMeta.rivals.length > 0 ? (
+                    selectedClubMeta.rivals.map((rivalId) => (
+                      <span key={rivalId} className="rival-club-chip">
+                        <img
+                          src={clubLogoUrl(rivalId)}
+                          alt={rivalId}
+                          onError={applyImageFallback(CLUB_LOGO_FALLBACK_DATA_URI)}
+                        />
+                        <span>{rivalId}</span>
+                      </span>
+                    ))
+                  ) : (
+                    <span style={{ fontSize: 12, color: 'var(--ink-muted)', fontWeight: 700 }}>
+                      联赛群雄逐鹿，宿敌对决一触即发
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
 
             <div className="club-stat-grid">
               {[
-                { label: '队伍羁绊', val: selectedClubMeta.initialTeam.羁绊, tone: '' },
-                { label: '队伍状态', val: selectedClubMeta.initialTeam.状态, tone: 'green' },
-                { label: '战术熟练', val: selectedClubMeta.initialTeam.熟练, tone: '' },
-                { label: '教练战术', val: selectedClubMeta.initialCoach.战术, tone: '' },
-                { label: '教练临场', val: selectedClubMeta.initialCoach.临场, tone: 'amber' },
-                { label: '教练声望', val: selectedClubMeta.initialCoach.声望, tone: 'green' },
+                { label: '队伍羁绊', val: selectedClubMeta.initialTeam.羁绊 },
+                { label: '队伍状态', val: selectedClubMeta.initialTeam.状态 },
+                { label: '战术熟练', val: selectedClubMeta.initialTeam.熟练 },
+                { label: '教练战术', val: selectedClubMeta.initialCoach.战术 },
+                { label: '教练临场', val: selectedClubMeta.initialCoach.临场 },
+                { label: '教练声望', val: selectedClubMeta.initialCoach.声望 },
               ].map((s) => (
                 <div key={s.label} className="club-stat-cell">
                   <div className="club-stat-head">
@@ -123,7 +161,7 @@ export function WelcomeView({ catalog, user, busy, onStartSeason, onLogin }: Wel
                     <strong>{s.val}</strong>
                   </div>
                   <div className="meter-track" style={{ height: 5 }}>
-                    <div className={`meter-fill ${s.tone}`} style={{ width: `${Math.min(100, s.val)}%` }} />
+                    <div className="meter-fill" style={{ width: `${Math.min(100, s.val)}%` }} />
                   </div>
                 </div>
               ))}

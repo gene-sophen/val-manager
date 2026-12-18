@@ -39,6 +39,11 @@ test('health, catalog, and static asset pipeline (ETag + fallback crest + traver
     assert.equal(catalog.status, 200);
     assert.equal(catalog.body.counts.normalCards, 384);
     assert.equal(catalog.body.counts.diamondCards, 20);
+    assert.equal(catalog.body.clubs.length, 12);
+    for (const club of catalog.body.clubs) {
+      assert.ok(typeof club.boardGoal === 'string' && club.boardGoal.length > 0, `Club ${club.id} must expose boardGoal`);
+      assert.ok(Array.isArray(club.rivals) && club.rivals.length >= 2, `Club ${club.id} must expose rivals`);
+    }
 
     // Real logo asset + ETag 304 check
     const logoPath = '/assets/' + encodeURIComponent('队伍logo') + '/EDG.png';
@@ -131,6 +136,15 @@ test('full E2E campaign: guest -> bind -> draft -> prep + idempotency -> BO3 spa
     assert.equal(confirmed.status, 200);
     assert.equal(confirmed.body.status, 'active');
     assert.equal(confirmed.body.stagePrep.budgetTotal, 2);
+    assert.equal(confirmed.body.leagueStandings.length, 12);
+    assert.equal(confirmed.body.stageBracket.matches.length, 3);
+    assert.equal(confirmed.body.stageBracket.playerStatus, 'upcoming');
+    assert.ok(confirmed.body.nextOpponentPreview);
+    assert.equal(confirmed.body.nextOpponentPreview.bestOf, 3);
+    assert.ok(confirmed.body.nextOpponentPreview.strongMaps.length >= 2);
+    assert.ok(Array.isArray(confirmed.body.playerMomentum));
+    assert.equal(confirmed.body.pendingGrandFinal, null);
+    const homePlayerIds = new Set<string>(confirmed.body.roster.map((p: any) => p.playerId));
 
     // 6. Spend 2 stage prep points (with Idempotency-Key replay check!) & resolve dynamic event
     const prep1 = await api(app, 'POST', `/api/seasons/${seasonId}/prep/action`, {
@@ -178,6 +192,15 @@ test('full E2E campaign: guest -> bind -> draft -> prep + idempotency -> BO3 spa
     assert.equal(createdMatch.status, 201);
     const matchId: string = createdMatch.body.id;
     assert.equal(createdMatch.body.status, 'veto');
+    assert.equal(createdMatch.body.bestOf, 3);
+    assert.ok(createdMatch.body.roundLabel?.includes('半决赛 BO3'));
+    assert.ok(createdMatch.body.scouting);
+    assert.equal(createdMatch.body.scouting.bestOf, 3);
+    assert.equal(createdMatch.body.scouting.clubId, createdMatch.body.awayRoster.id);
+    // Anti-duplicate guarantee: zero overlap between home starting 5 and AI opponent roster
+    for (const opp of createdMatch.body.awayRoster.players) {
+      assert.equal(homePlayerIds.has(opp.playerId), false, `AI opponent must not duplicate home player ${opp.playerId}`);
+    }
 
     let matchState = createdMatch.body;
     while (matchState.status === 'veto') {
@@ -237,17 +260,113 @@ test('full E2E campaign: guest -> bind -> draft -> prep + idempotency -> BO3 spa
     assert.ok(frameBytes < 40_000, `RoundFrame should be lightweight (~8-25KB), got ${frameBytes}B`);
 
     // Finish remaining maps of BO3
+    let latestAdvance = simMap1.body;
     let latestMatch = simMap1.body.match;
     while (latestMatch.status === 'live') {
       const next = await api(app, 'POST', `/api/matches/${matchId}/map/simulate`, { token });
       assert.equal(next.status, 200);
+      latestAdvance = next.body;
       latestMatch = next.body.match;
     }
     assert.equal(latestMatch.status, 'completed');
+    assert.equal(latestAdvance.seriesCompleted, true);
 
-    // Verify season advanced past stage 0!
+    if (latestMatch.scoreHomeMaps > latestMatch.scoreAwayMaps) {
+      // Won Semifinal BO3 -> Grand Final BO5 unlocked (NOT prematurely settled!)
+      assert.equal(latestAdvance.stageSettlement, null);
+      assert.ok(latestAdvance.grandFinalUnlocked, 'Winning SF BO3 must unlock Grand Final BO5');
+
+      const midSeason = await api(app, 'GET', `/api/seasons/${seasonId}`, { token });
+      assert.equal(midSeason.status, 200);
+      assert.equal(midSeason.body.stageIndex, 0);
+      assert.ok(midSeason.body.pendingGrandFinal);
+      assert.equal(
+        midSeason.body.pendingGrandFinal.finalOpponentClubId,
+        latestAdvance.grandFinalUnlocked.finalOpponentClubId
+      );
+      assert.equal(midSeason.body.stageBracket.playerStatus, 'in_final');
+      assert.equal(midSeason.body.nextOpponentPreview.bestOf, 5);
+      assert.equal(
+        midSeason.body.nextOpponentPreview.clubId,
+        midSeason.body.pendingGrandFinal.finalOpponentClubId
+      );
+
+      // Create & play the Grand Final BO5!
+      const gfCreated = await api(app, 'POST', `/api/seasons/${seasonId}/matches`, {
+        token,
+        body: { isGrandFinal: true },
+      });
+      assert.equal(gfCreated.status, 201);
+      assert.equal(gfCreated.body.bestOf, 5);
+      assert.equal(gfCreated.body.awayClubId, midSeason.body.pendingGrandFinal.finalOpponentClubId);
+      assert.ok(gfCreated.body.roundLabel?.includes('总决赛 BO5'));
+      assert.equal(gfCreated.body.scouting.bestOf, 5);
+      for (const opp of gfCreated.body.awayRoster.players) {
+        assert.equal(homePlayerIds.has(opp.playerId), false, `Grand Final AI must not duplicate ${opp.playerId}`);
+      }
+
+      let gfState = gfCreated.body;
+      while (gfState.status === 'veto') {
+        const step = gfState.vetoState.steps[gfState.vetoState.stepIndex];
+        const used = new Set([
+          ...gfState.vetoState.banned.map((b: any) => b.mapId),
+          ...gfState.vetoState.picked.map((p: any) => p.mapId),
+        ]);
+        const nextMap = gfState.vetoState.pool.find((m: string) => !used.has(m));
+        const payload = step.action === 'ban' || step.action === 'pick' ? { mapId: nextMap } : { side: 'attack' };
+        const r = await api(app, 'POST', `/api/matches/${gfCreated.body.id}/veto`, { token, body: payload });
+        assert.equal(r.status, 200);
+        gfState = r.body;
+      }
+      assert.equal(gfState.status, 'prep');
+      assert.equal(gfState.seriesMaps.length, 5);
+
+      const gfLive = await api(app, 'PUT', `/api/matches/${gfCreated.body.id}/prep`, {
+        token,
+        body: { startLive: true },
+      });
+      assert.equal(gfLive.status, 200);
+
+      let gfAdvance: any = null;
+      let gfLatest = gfLive.body;
+      while (gfLatest.status === 'live') {
+        const next = await api(app, 'POST', `/api/matches/${gfCreated.body.id}/map/simulate`, { token });
+        assert.equal(next.status, 200);
+        gfAdvance = next.body;
+        gfLatest = next.body.match;
+      }
+      assert.equal(gfLatest.status, 'completed');
+      assert.ok(gfAdvance.stageSettlement, 'Completing Grand Final BO5 must settle the stage');
+      if (gfLatest.scoreHomeMaps > gfLatest.scoreAwayMaps) {
+        assert.equal(gfAdvance.stageSettlement.rank, 1);
+        assert.equal(gfAdvance.stageSettlement.pointsGain, 6);
+        assert.equal(gfAdvance.stageSettlement.championClubId, 'EDG');
+      } else {
+        assert.equal(gfAdvance.stageSettlement.rank, 2);
+        assert.equal(gfAdvance.stageSettlement.pointsGain, 4);
+        assert.equal(gfAdvance.stageSettlement.championClubId, gfCreated.body.awayClubId);
+      }
+    } else {
+      // Lost Semifinal BO3 -> deterministic earned rank (4 if 1:2, 6 if 0:2)
+      assert.equal(latestAdvance.grandFinalUnlocked, null);
+      assert.ok(latestAdvance.stageSettlement);
+      if (latestMatch.scoreHomeMaps === 1 && latestMatch.scoreAwayMaps === 2) {
+        assert.equal(latestAdvance.stageSettlement.rank, 4);
+        assert.equal(latestAdvance.stageSettlement.pointsGain, 1);
+      } else {
+        assert.equal(latestAdvance.stageSettlement.rank, 6);
+        assert.equal(latestAdvance.stageSettlement.pointsGain, 0);
+      }
+      assert.ok(typeof latestAdvance.stageSettlement.championClubId === 'string' && latestAdvance.stageSettlement.championClubId.length > 0);
+    }
+
+    // Verify season advanced past stage 0 with enriched standings & bracket!
     const afterSeason = await api(app, 'GET', `/api/seasons/${seasonId}`, { token });
     assert.ok(afterSeason.body.stageIndex >= 1, `Expected stageIndex >= 1, got ${afterSeason.body.stageIndex}`);
+    assert.equal(afterSeason.body.leagueStandings.length, 12);
+    assert.equal(afterSeason.body.stageBracket.matches.length, 3);
+    assert.equal(afterSeason.body.pendingGrandFinal, null);
+    assert.ok(afterSeason.body.nextOpponentPreview);
 
     // If transfer pack was granted (missed Masters catch-up), verify transfer confirm works!
     if (afterSeason.body.reinforcePack) {
@@ -848,5 +967,285 @@ parentPort.on('message', (task) => {
   } finally {
     await pool.shutdown();
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('tournament flow: auto-detected Grand Final BO5, earned rank 1/2, anti-duplicate rosters, and accurate international club regions', async () => {
+  const app = createAppServer({ dbPath: ':memory:', workerCount: 2 });
+  try {
+    const guest = await api(app, 'POST', '/api/auth/guest');
+    assert.equal(guest.status, 201);
+    const token: string = guest.body.token;
+
+    const started = await api(app, 'POST', '/api/seasons', {
+      token,
+      body: { clubId: 'EDG', seed: 'gf-intl-flow-2027' },
+    });
+    assert.equal(started.status, 201);
+    const seasonId: string = started.body.id;
+
+    const confirmed = await api(app, 'POST', `/api/seasons/${seasonId}/roster/confirm`, {
+      token,
+      body: { packIndex: 0, cardIds: started.body.starterPacks[0].recommendedLineupIds },
+    });
+    assert.equal(confirmed.status, 200);
+    const homePlayerIds = new Set<string>(confirmed.body.roster.map((p: any) => p.playerId));
+
+    // Verify international stage (stageIndex = 1, 第一大师赛) uses real INTERNATIONAL_CLUBS regions
+    const expectedIntlRegions: Record<string, string> = {
+      FNC: 'EMEA',
+      TH: 'EMEA',
+      PRX: 'PAC',
+      GEN: 'PAC',
+      T1: 'PAC',
+      G2: 'AMER',
+      NRG: 'AMER',
+    };
+
+    // Temporarily jump season to stage 1 (Masters 1) to verify international opponent region & anti-duplicate
+    app.db.sqlite.prepare('UPDATE seasons SET stage_index = 1 WHERE id = ?').run(seasonId);
+    const intlSeasonView = await api(app, 'GET', `/api/seasons/${seasonId}`, { token });
+    assert.equal(intlSeasonView.status, 200);
+    assert.equal(intlSeasonView.body.stage.isInternational, true);
+    assert.ok(intlSeasonView.body.nextOpponentPreview);
+    const previewClubId: string = intlSeasonView.body.nextOpponentPreview.clubId;
+    assert.equal(
+      intlSeasonView.body.nextOpponentPreview.region,
+      expectedIntlRegions[previewClubId],
+      `International club ${previewClubId} must have accurate region ${expectedIntlRegions[previewClubId]}`
+    );
+
+    const intlMatch = await api(app, 'POST', `/api/seasons/${seasonId}/matches`, { token, body: {} });
+    assert.equal(intlMatch.status, 201);
+    assert.equal(intlMatch.body.bestOf, 3);
+    assert.equal(intlMatch.body.awayClubId, previewClubId);
+    assert.equal(intlMatch.body.awayRoster.region, expectedIntlRegions[previewClubId]);
+    assert.equal(intlMatch.body.scouting.region, expectedIntlRegions[previewClubId]);
+    for (const opp of intlMatch.body.awayRoster.players) {
+      assert.equal(homePlayerIds.has(opp.playerId), false, `International AI must not duplicate ${opp.playerId}`);
+    }
+
+    // Mark the Masters 1 Semifinal BO3 as a 2:1 win in DB to deterministically test auto-detected BO5 Grand Final
+    app.db.sqlite
+      .prepare("UPDATE matches SET status = 'completed', score_home_maps = 2, score_away_maps = 1 WHERE id = ?")
+      .run(intlMatch.body.id);
+
+    const gfPendingView = await api(app, 'GET', `/api/seasons/${seasonId}`, { token });
+    assert.equal(gfPendingView.status, 200);
+    assert.ok(gfPendingView.body.pendingGrandFinal, 'Completed SF BO3 win must expose pendingGrandFinal');
+    const gfOppId: string = gfPendingView.body.pendingGrandFinal.finalOpponentClubId;
+    assert.equal(
+      gfPendingView.body.pendingGrandFinal.finalOpponentRegion,
+      expectedIntlRegions[gfOppId],
+      `Grand Final international opponent ${gfOppId} must have accurate region`
+    );
+    assert.equal(gfPendingView.body.stageBracket.playerStatus, 'in_final');
+    assert.equal(gfPendingView.body.stageBracket.matches[2].teamA, 'EDG');
+    assert.equal(gfPendingView.body.stageBracket.matches[2].teamB, gfOppId);
+
+    // Calling POST /matches WITHOUT isGrandFinal must auto-detect pendingGrandFinal and create BO5!
+    const autoGf = await api(app, 'POST', `/api/seasons/${seasonId}/matches`, { token, body: {} });
+    assert.equal(autoGf.status, 201);
+    assert.equal(autoGf.body.bestOf, 5);
+    assert.equal(autoGf.body.awayClubId, gfOppId);
+    assert.equal(autoGf.body.awayRoster.region, expectedIntlRegions[gfOppId]);
+    assert.ok(autoGf.body.roundLabel?.includes('总决赛 BO5'));
+    assert.equal(autoGf.body.scouting.bestOf, 5);
+    for (const opp of autoGf.body.awayRoster.players) {
+      assert.equal(homePlayerIds.has(opp.playerId), false, `Grand Final AI must not duplicate ${opp.playerId}`);
+    }
+
+    // Complete the auto-detected Grand Final BO5 and verify earned rank 1 or 2 + stage advancement
+    let gfState = autoGf.body;
+    while (gfState.status === 'veto') {
+      const step = gfState.vetoState.steps[gfState.vetoState.stepIndex];
+      const used = new Set([
+        ...gfState.vetoState.banned.map((b: any) => b.mapId),
+        ...gfState.vetoState.picked.map((p: any) => p.mapId),
+      ]);
+      const nextMap = gfState.vetoState.pool.find((m: string) => !used.has(m));
+      const payload = step.action === 'ban' || step.action === 'pick' ? { mapId: nextMap } : { side: 'attack' };
+      const r = await api(app, 'POST', `/api/matches/${autoGf.body.id}/veto`, { token, body: payload });
+      assert.equal(r.status, 200);
+      gfState = r.body;
+    }
+    assert.equal(gfState.seriesMaps.length, 5);
+    await api(app, 'PUT', `/api/matches/${autoGf.body.id}/prep`, { token, body: { startLive: true } });
+
+    let gfAdvance: any = null;
+    let gfLatest = { status: 'live', scoreHomeMaps: 0, scoreAwayMaps: 0 };
+    while (gfLatest.status === 'live') {
+      const res = await api(app, 'POST', `/api/matches/${autoGf.body.id}/map/simulate`, { token });
+      assert.equal(res.status, 200);
+      gfAdvance = res.body;
+      gfLatest = res.body.match;
+    }
+    assert.equal(gfLatest.status, 'completed');
+    assert.ok(gfAdvance.stageSettlement);
+    if (gfLatest.scoreHomeMaps > gfLatest.scoreAwayMaps) {
+      assert.equal(gfAdvance.stageSettlement.rank, 1);
+      assert.equal(gfAdvance.stageSettlement.pointsGain, 6);
+      assert.equal(gfAdvance.stageSettlement.championClubId, 'EDG');
+    } else {
+      assert.equal(gfAdvance.stageSettlement.rank, 2);
+      assert.equal(gfAdvance.stageSettlement.pointsGain, 4);
+      assert.equal(gfAdvance.stageSettlement.championClubId, gfOppId);
+    }
+
+    const postGfSeason = await api(app, 'GET', `/api/seasons/${seasonId}`, { token });
+    assert.equal(postGfSeason.status, 200);
+    assert.equal(postGfSeason.body.stageIndex, 2);
+    assert.equal(postGfSeason.body.pendingGrandFinal, null);
+    assert.equal(postGfSeason.body.leagueStandings.length, 12);
+    assert.ok(Array.isArray(postGfSeason.body.playerMomentum));
+    // Masters 1 has transfer window after -> reinforcePack must be granted with earned reroll (rank <= 2)!
+    assert.ok(postGfSeason.body.reinforcePack);
+    assert.equal(postGfSeason.body.reinforcePack.cards.length, 8);
+    assert.equal(gfAdvance.stageSettlement.transferRerollGranted, true);
+    assert.equal(postGfSeason.body.transferRerollsLeft, 1);
+
+    // Test earned reroll regenerates fresh 8-card pack and decrements transferRerollsLeft to 0
+    const oldPackIds = postGfSeason.body.reinforcePack.cards.map((c: any) => c.cardId).join(',');
+    const rerollRes = await api(app, 'POST', `/api/seasons/${seasonId}/transfer/reroll`, { token });
+    assert.equal(rerollRes.status, 200);
+    assert.equal(rerollRes.body.transferRerollsLeft, 0);
+    assert.equal(rerollRes.body.pack.cards.length, 8);
+    assert.notEqual(rerollRes.body.pack.cards.map((c: any) => c.cardId).join(','), oldPackIds);
+
+    // Second reroll rejected with 409
+    const rerollAgain = await api(app, 'POST', `/api/seasons/${seasonId}/transfer/reroll`, { token });
+    assert.equal(rerollAgain.status, 409);
+
+    // Reject swapping 3 players (> maxSwaps=2)
+    const freshPool = rerollRes.body.pack.cards;
+    const cnPool = freshPool.filter((c: any) => c.region === 'CN');
+    if (cnPool.length >= 3) {
+      const currentRoster = rerollRes.body.season.roster;
+      const tooManySwaps = [currentRoster[0].cardId, currentRoster[1].cardId, cnPool[0].cardId, cnPool[1].cardId, cnPool[2].cardId];
+      const badTransfer = await api(app, 'POST', `/api/seasons/${seasonId}/transfer/confirm`, {
+        token,
+        body: { cardIds: tooManySwaps },
+      });
+      assert.equal(badTransfer.status, 400);
+    }
+
+    // Valid 1-swap transfer succeeds and clears reinforcePack
+    const currentRoster = rerollRes.body.season.roster;
+    const validSwapCandidate = freshPool.find((c: any) => c.region === 'CN') ?? freshPool[0];
+    const validTransfer = await api(app, 'POST', `/api/seasons/${seasonId}/transfer/confirm`, {
+      token,
+      body: { cardIds: [validSwapCandidate.cardId, ...currentRoster.slice(1).map((c: any) => c.cardId)] },
+    });
+    assert.equal(validTransfer.status, 200);
+    assert.equal(validTransfer.body.retainedCount, 4);
+    assert.equal(validTransfer.body.season.reinforcePack, null);
+  } finally {
+    await app.close();
+  }
+});
+
+test('post-stage Scout 3-pick-1 mini-pack lifecycle: unlock, focus open, max-1 swap guard, and clean resolve', async () => {
+  const app = createAppServer({ dbPath: ':memory:', workerCount: 2 });
+  try {
+    const guest = await api(app, 'POST', '/api/auth/guest');
+    const token = guest.body.token;
+    const ssn = await api(app, 'POST', '/api/seasons', { token, body: { clubId: 'BLG', seed: 'scout-e2e-seed' } });
+    assert.equal(ssn.status, 201);
+    const seasonId = ssn.body.id;
+
+    // Unified starter packs: 3 packs x 8 cards
+    assert.equal(ssn.body.starterPacks.length, 3);
+    assert.equal(ssn.body.starterPacks[0].cards.length, 8);
+
+    const confirmRes = await api(app, 'POST', `/api/seasons/${seasonId}/roster/confirm`, {
+      token,
+      body: { packIndex: 0, cardIds: ssn.body.starterPacks[0].recommendedLineupIds },
+    });
+    assert.equal(confirmRes.status, 200);
+    // Verify club starting Team DNA is preserved (BLG starts with 羁绊>=64, 状态=58, 熟练>=66) & map spread >= 45
+    assert.ok(confirmRes.body.team.羁绊 >= 64, `Expected preserved BLG bond >= 64, got ${confirmRes.body.team.羁绊}`);
+    assert.equal(confirmRes.body.team.状态, 58);
+    assert.ok(confirmRes.body.team.熟练 >= 66);
+    const mapVals = Object.values(confirmRes.body.mapKnowledge) as number[];
+    assert.ok(Math.max(...mapVals) - Math.min(...mapVals) >= 45, 'Expected wide club map spread >= 45');
+
+    // Seed a Stage 0 BO3 win directly so we can play Stage 0 BO5 Grand Final -> qualifies for Masters 1 -> unlocks Scout Mini-Pack!
+    const mSemi = await api(app, 'POST', `/api/seasons/${seasonId}/matches`, { token, body: {} });
+    assert.equal(mSemi.status, 201);
+    app.db.sqlite
+      .prepare("UPDATE matches SET status = 'completed', score_home_maps = 2, score_away_maps = 0 WHERE id = ?")
+      .run(mSemi.body.id);
+
+    const mGf = await api(app, 'POST', `/api/seasons/${seasonId}/matches`, { token, body: { isGrandFinal: true } });
+    assert.equal(mGf.status, 201);
+    let gfState = mGf.body;
+    while (gfState.status === 'veto') {
+      const step = gfState.vetoState.steps[gfState.vetoState.stepIndex];
+      const used = new Set([
+        ...gfState.vetoState.banned.map((b: any) => b.mapId),
+        ...gfState.vetoState.picked.map((p: any) => p.mapId),
+      ]);
+      const nextMap = gfState.vetoState.pool.find((m: string) => !used.has(m));
+      const payload = step.action === 'ban' || step.action === 'pick' ? { mapId: nextMap } : { side: 'attack' };
+      gfState = (await api(app, 'POST', `/api/matches/${mGf.body.id}/veto`, { token, body: payload })).body;
+    }
+    await api(app, 'PUT', `/api/matches/${mGf.body.id}/prep`, { token, body: { startLive: true } });
+
+    let lastRes: any = null;
+    let curMatch = { status: 'live' };
+    while (curMatch.status === 'live') {
+      const r = await api(app, 'POST', `/api/matches/${mGf.body.id}/map/simulate`, { token });
+      assert.equal(r.status, 200);
+      lastRes = r.body;
+      curMatch = r.body.match;
+    }
+
+    // Rank 1 or 2 qualifies for Masters 1 -> unlocks Scout Mini-Pack!
+    assert.equal(lastRes.stageSettlement.scoutUnlocked, true);
+    assert.equal(lastRes.stageSettlement.transferUnlocked, false);
+
+    const viewBeforeOpen = await api(app, 'GET', `/api/seasons/${seasonId}`, { token });
+    assert.ok(viewBeforeOpen.body.pendingScoutPack);
+    assert.equal(viewBeforeOpen.body.pendingScoutPack.pack, null);
+
+    // Open with focus='controller'
+    const openRes = await api(app, 'POST', `/api/seasons/${seasonId}/scout/open`, {
+      token,
+      body: { focus: 'controller' },
+    });
+    assert.equal(openRes.status, 200);
+    assert.equal(openRes.body.pack.cards.length, 3);
+    assert.equal(openRes.body.pack.maxSwaps, 1);
+    assert.equal(openRes.body.pack.focus, 'controller');
+
+    const roster = openRes.body.season.roster;
+    const scoutCards = openRes.body.pack.cards;
+
+    // Reject swapping 2 players (> maxSwaps=1)
+    const cnScoutCards = scoutCards.filter((c: any) => c.region === 'CN');
+    if (cnScoutCards.length >= 2) {
+      const badResolve = await api(app, 'POST', `/api/seasons/${seasonId}/scout/resolve`, {
+        token,
+        body: { cardIds: [cnScoutCards[0].cardId, cnScoutCards[1].cardId, ...roster.slice(2).map((c: any) => c.cardId)] },
+      });
+      assert.equal(badResolve.status, 400);
+    }
+
+    // Valid 1-swap resolve succeeds and clears pendingScoutPack
+    const pickCard = scoutCards.find((c: any) => c.region === 'CN') ?? scoutCards[0];
+    const replaceIdx = roster.findIndex((c: any) => c.region !== 'CN');
+    const targetIdx = replaceIdx >= 0 ? replaceIdx : 0;
+    const nextIds = roster.map((c: any, idx: number) => (idx === targetIdx ? pickCard.cardId : c.cardId));
+
+    const okResolve = await api(app, 'POST', `/api/seasons/${seasonId}/scout/resolve`, {
+      token,
+      body: { cardIds: nextIds },
+    });
+    assert.equal(okResolve.status, 200);
+    assert.equal(okResolve.body.swappedCount, 1);
+    assert.equal(okResolve.body.retainedCount, 4);
+    assert.equal(okResolve.body.season.pendingScoutPack, null);
+  } finally {
+    await app.close();
   }
 });

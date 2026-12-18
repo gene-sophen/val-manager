@@ -139,7 +139,8 @@ export function evaluateFivePillars(
 export function summarizeTeamFivePillars(
   team: TeamRosterInput,
   mapId?: MapId,
-  agents?: readonly string[]
+  agents?: readonly string[],
+  activeMaps?: readonly MapId[]
 ): {
   player: number;
   team: number;
@@ -159,10 +160,17 @@ export function summarizeTeamFivePillars(
       : recommendAgents(team.players, mapId, team.seasonalBuffs);
     mapComp = clamp(Math.round(0.65 * (team.mapKnowledge[mapId] ?? 50) + 0.35 * clamp(50 + comp.agentFitDelta * 6)));
   } else {
-    const avgMap =
-      Object.values(team.mapKnowledge).reduce((s, v) => s + v, 0) /
-      Math.max(1, Object.values(team.mapKnowledge).length);
-    mapComp = clamp(Math.round(avgMap));
+    // Evaluate core Top-5 playable maps inside the active 7-map pool (excluding the 2 permaban weak maps)
+    const poolKeys = activeMaps && activeMaps.length > 0
+      ? activeMaps
+      : (Object.keys(team.mapKnowledge) as MapId[]);
+    const sortedScores = poolKeys
+      .map((m) => team.mapKnowledge[m] ?? 50)
+      .sort((a, b) => b - a);
+    const coreCount = Math.min(5, Math.max(1, sortedScores.length));
+    const coreAvg =
+      sortedScores.slice(0, coreCount).reduce((s, v) => s + v, 0) / coreCount;
+    mapComp = clamp(Math.round(coreAvg));
   }
 
   const topAtk = Math.max(...team.tacticalProfile.attack);

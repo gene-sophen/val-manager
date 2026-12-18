@@ -255,6 +255,103 @@ export interface MatchReviewSummary {
   attributions: DecisionAttribution[];
   playerStats?: PlayerBoxScore[];
   mvpPlayerId?: string | null;
+  mvpSide?: 'home' | 'away' | null;
+}
+
+export interface LeagueStandingEntry {
+  clubId: string;
+  name: string;
+  points: number;
+  titles: number;
+  bestRank: number | null;
+  isPlayer: boolean;
+  lastStageRank: number | null;
+}
+
+export interface BracketMatchNode {
+  round: 'semifinal' | 'final';
+  label: string;
+  teamA: string;
+  teamB: string;
+  scoreA: number | null;
+  scoreB: number | null;
+  winner: string | null;
+  isPlayerMatch: boolean;
+}
+
+export interface StageBracketSummary {
+  stageIndex: number;
+  stageName: string;
+  isInternational: boolean;
+  matches: BracketMatchNode[];
+  champion: string | null;
+  playerStatus: 'upcoming' | 'in_final' | 'completed';
+}
+
+export interface OpponentScoutingPreview {
+  clubId: string;
+  name: string;
+  region: Region;
+  roundLabel: string;
+  bestOf: 3 | 5;
+  archetypeLabel: string;
+  starPlayers: Array<{
+    name: string;
+    rating: number;
+    signatureAgent: string;
+    tier: CardTier;
+    traitOrMoment?: string | null;
+    traitConditionHint?: string | null;
+  }>;
+  strongMaps: Array<{ mapId: MapId; score: number }>;
+  weakMap: { mapId: MapId; score: number } | null;
+  favoriteAttackTactic: string;
+  favoriteDefenseTactic: string;
+  counterAttackHint: string;
+  counterDefenseHint: string;
+}
+
+export interface PlayerMomentumTag {
+  playerId: string;
+  label: string;
+  tone: 'hot' | 'calm' | 'new' | 'reunion';
+  detail: string;
+}
+
+export interface GrandFinalOpportunity {
+  stageIndex: number;
+  stageName: string;
+  semifinalOpponent: string;
+  semifinalScoreHome: number;
+  semifinalScoreAway: number;
+  finalOpponentClubId: string;
+  finalOpponentName: string;
+  finalOpponentRegion: Region;
+}
+
+export type PackKind = 'starter' | 'scout' | 'enhanced' | 'summit';
+
+export type ScoutFocus = 'any' | 'duelist' | 'controller' | 'initiator' | 'sentinel' | 'import';
+
+export interface StageSettlementSummary {
+  stageIndex: number;
+  stageName: string;
+  seriesWon: boolean;
+  seriesScoreHome: number;
+  seriesScoreAway: number;
+  rank: number;
+  pointsGain: number;
+  totalChampionshipPoints: number;
+  prestigeDelta: number;
+  honorUnlocked: boolean;
+  championClubId?: string | null;
+  nextStageName: string | null;
+  missedMastersSkipped: { stageName: string; catchupGranted: boolean } | null;
+  transferUnlocked: boolean;
+  transferRerollGranted?: boolean;
+  scoutUnlocked?: boolean;
+  mapRotation: { added: MapId[]; removed: MapId[] } | null;
+  seasonCompleted: boolean;
 }
 
 export type StagePrepActionId =

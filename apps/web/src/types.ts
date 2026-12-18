@@ -1,36 +1,63 @@
 export type {
   AgentRole,
+  BracketMatchNode,
   CardTier,
   EconomyDirective,
+  GrandFinalOpportunity,
+  LeagueStandingEntry,
   MapId,
   MatchReviewSummary,
+  OpponentScoutingPreview,
+  PackKind,
   PlayerBoxScore,
   PlayerCard,
+  PlayerMomentumTag,
   Region,
   RoundFrameEvent,
+  ScoutFocus,
   Side,
+  StageBracketSummary,
+  StageSettlementSummary,
   TacticalPriorities,
   WatchMode,
 } from '../../../packages/shared/src/types.ts';
 
 export {
   AGENT_ROLES,
+  ATTACK_TACTICS,
+  DEFENSE_TACTICS,
   getAgentRole,
+  getTacticMatchup,
+  TACTIC_MATRIX,
   TACTIC_NAMES,
   type MapMeta,
 } from '../../../packages/shared/src/constants.ts';
 
+export {
+  DIAMOND_MOMENT_RULES,
+  GOLD_TRAIT_RULES,
+} from '../../../packages/shared/src/card-effects.ts';
+
 import type {
   AgentRole,
+  CardTier,
   CoachStats,
   DecisionAttribution,
   EconomyDirective,
+  GrandFinalOpportunity,
+  LeagueStandingEntry,
   MapId,
   MatchReviewSummary,
+  OpponentScoutingPreview,
+  PackKind,
   PlayerCard,
+  PlayerMomentumTag,
   Region,
   RoundFrameEvent,
+  ScoutFocus,
   Side,
+  StageBracketSummary,
+  StageSettlementSummary,
   TacticalPriorities,
   TeamStats,
 } from '../../../packages/shared/src/types.ts';
@@ -67,13 +94,23 @@ export interface CareerProfile {
 
 export interface GeneratedPack {
   packIndex: number;
-  kind: string;
+  kind: PackKind;
   cards: PlayerCard[];
   cnCount: number;
   importCount: number;
   diamondCount: number;
   goldCount: number;
+  highestTier?: CardTier;
+  maxSwaps?: number;
+  focus?: ScoutFocus;
   recommendedLineupIds: string[];
+}
+
+export interface PendingScoutPack {
+  stageIndex: number;
+  stageName: string;
+  focus: ScoutFocus | null;
+  pack: GeneratedPack | null;
 }
 
 export interface RosterValidation {
@@ -106,6 +143,8 @@ export interface CatalogResponse {
     initialTeam: TeamStats;
     initialCoach: CoachStats;
     strongMaps: [MapId, MapId];
+    boardGoal?: string;
+    rivals?: string[];
   }>;
   maps: Record<MapId, MapMeta>;
   agents: string[];
@@ -119,9 +158,19 @@ export interface StageResultRecord {
   stageIndex: number;
   stageId?: string;
   stageName?: string;
+  wonFeatured?: boolean;
+  seriesScoreHome?: number;
+  seriesScoreAway?: number;
   rank: number;
   pointsGain: number;
+  prestigeDelta?: number;
+  honorUnlocked?: boolean;
+  championClubId?: string | null;
+  transferUnlocked?: boolean;
+  scoutUnlocked?: boolean;
+  mapRotation?: { added: MapId[]; removed: MapId[] } | null;
   qualified?: boolean;
+  catchupGranted?: boolean;
   [key: string]: unknown;
 }
 
@@ -129,6 +178,9 @@ export interface MapSettlementSummary {
   coachTacticsDelta: number;
   coachClutchDelta: number;
   mapCoachDelta: number;
+  mapLineupDelta?: number;
+  teamBondDelta?: number;
+  teamMasteryDelta?: number;
   [key: string]: unknown;
 }
 
@@ -181,6 +233,8 @@ export interface SeasonView {
   starterPacks?: GeneratedPack[];
   draftLineupsByPack?: Record<string, string[]>;
   reinforcePack: GeneratedPack | null;
+  pendingScoutPack?: PendingScoutPack | null;
+  transferRerollsLeft?: number;
   championshipPoints: number;
   stageResults: StageResultRecord[];
   missedMastersCatchup: boolean;
@@ -211,6 +265,11 @@ export interface SeasonView {
     score_away_maps: number;
     away_club_id: string | null;
   } | null;
+  leagueStandings?: LeagueStandingEntry[];
+  stageBracket?: StageBracketSummary | null;
+  nextOpponentPreview?: OpponentScoutingPreview | null;
+  pendingGrandFinal?: GrandFinalOpportunity | null;
+  playerMomentum?: PlayerMomentumTag[];
 }
 
 export interface RoundFrameSummary {
@@ -294,12 +353,16 @@ export interface MatchView {
   };
   roundsByMap: Record<string, RoundFrameSummary[]>;
   reviews: MatchReviewSummary[];
+  scouting?: OpponentScoutingPreview | null;
+  roundLabel?: string;
 }
 
 export interface StepRoundResponse {
   newRounds: RoundFrameSummary[];
   mapReview: MatchReviewSummary | null;
   mapSettlement: MapSettlementSummary | null;
+  stageSettlement?: StageSettlementSummary | null;
+  grandFinalUnlocked?: GrandFinalOpportunity | null;
   seriesCompleted: boolean;
   match: MatchView;
 }

@@ -1,12 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { applyImageFallback, cardPortraitUrl, PORTRAIT_FALLBACK_DATA_URI } from '../../api';
 import { sfx } from '../../audio/sfx';
-import { getAgentRole, ROLE_LABELS, type AgentRole, type GeneratedPack, type PlayerCard, type SeasonView } from '../../types';
+import {
+  getAgentRole,
+  ROLE_LABELS,
+  type AgentRole,
+  type CardTier,
+  type GeneratedPack,
+  type PlayerCard,
+  type SeasonView,
+} from '../../types';
 import { computeWaveRevealSchedule } from '../../utils/pack-reveal';
 import { BottomSheet } from '../BottomSheet';
-import { IconInfo, IconSparkle } from '../Icons';
+import { IconInfo } from '../Icons';
 import { PlayerCardView, type CardRevealState } from '../PlayerCard';
 import { PlayerDetailSheet } from '../PlayerDetailSheet';
+import { PackFoilEnvelope, PackTeaserBar, WalkoutSpotlight } from './PackOpeningStage';
 
 export function getRolesOfSquad(cards: PlayerCard[]): Set<AgentRole> {
   const out = new Set<AgentRole>();
@@ -25,6 +34,20 @@ function getPackRecommendedAvg(pack: GeneratedPack): number {
   const pool = recCards.length > 0 ? recCards : pack.cards.slice(0, 5);
   if (pool.length === 0) return 0;
   return pool.reduce((sum, c) => sum + c.rating, 0) / pool.length;
+}
+
+function computePeakTier(cards: PlayerCard[]): CardTier {
+  if (cards.some((c) => c.tier === '钻')) return '钻';
+  if (cards.some((c) => c.tier === '金')) return '金';
+  if (cards.some((c) => c.tier === '银')) return '银';
+  return '铜';
+}
+
+function pickSpotlightIds(cards: PlayerCard[]): Set<string> {
+  const diamonds = cards.filter((c) => c.tier === '钻');
+  if (diamonds.length > 0) return new Set(diamonds.map((c) => c.cardId));
+  const topGold = cards.filter((c) => c.tier === '金').sort((a, b) => b.rating - a.rating)[0];
+  return topGold ? new Set([topGold.cardId]) : new Set();
 }
 
 function readOpenedPacksSession(season: SeasonView): Record<number, boolean> {
@@ -66,6 +89,7 @@ export function StarterDraftView({
 }: StarterDraftViewProps) {
   const [packIdx, setPackIdx] = useState<number>(0);
   const [openedPacks, setOpenedPacks] = useState<Record<number, boolean>>(() => readOpenedPacksSession(season));
+  const [flipMode, setFlipMode] = useState<'auto' | 'manual'>('auto');
   const [localDrafts, setLocalDrafts] = useState<Record<number, string[]>>(() => ({
     0: season.draftLineupsByPack?.['0'] ?? [],
     1: season.draftLineupsByPack?.['1'] ?? [],
@@ -75,6 +99,7 @@ export function StarterDraftView({
   const [detailSheetCard, setDetailSheetCard] = useState<PlayerCard | null>(null);
   const [compareCards, setCompareCards] = useState<PlayerCard[]>([]);
   const [compareSheetOpen, setCompareSheetOpen] = useState<boolean>(false);
+  const [walkoutQueue, setWalkoutQueue] = useState<PlayerCard[]>([]);
   const [revealedIds, setRevealedIds] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {};
     const opened = readOpenedPacksSession(season);
@@ -98,7 +123,6 @@ export function StarterDraftView({
     return () => clearRevealTimers();
   }, []);
 
-  // Persist openedPacks in sessionStorage keyed by season.id
   useEffect(() => {
     try {
       sessionStorage.setItem(`val_manager_opened_packs_${season.id}`, JSON.stringify(openedPacks));
@@ -110,6 +134,7 @@ export function StarterDraftView({
   const revealAllInstant = (cards: PlayerCard[]) => {
     clearRevealTimers();
     setWaveActive(false);
+    setWalkoutQueue([]);
     setRevealedIds((prev) => {
       const next = { ...prev };
       for (const c of cards) next[c.cardId] = true;
@@ -118,17 +143,24 @@ export function StarterDraftView({
     setJustRevealedIds({});
   };
 
-  const startWaveReveal = (cards: PlayerCard[]) => {
+  const startWaveReveal = (cards: PlayerCard[], triggerWalkout = true) => {
     clearRevealTimers();
     setWaveActive(true);
     const schedule = computeWaveRevealSchedule(cards);
     const maxDelay = schedule[schedule.length - 1]?.delayMs ?? 0;
+    const spots = triggerWalkout ? pickSpotlightIds(cards) : new Set<string>();
 
     for (const step of schedule) {
+      const card = cards.find((c) => c.cardId === step.cardId);
       const t1 = window.setTimeout(() => {
         setRevealedIds((prev) => ({ ...prev, [step.cardId]: true }));
         setJustRevealedIds((prev) => ({ ...prev, [step.cardId]: true }));
         sfx.playCardFlip(step.tier);
+        if (card && spots.has(card.cardId)) {
+          setWalkoutQueue((prev) =>
+            prev.some((x) => x.cardId === card.cardId) ? prev : [...prev, card]
+          );
+        }
       }, step.delayMs);
       const t2 = window.setTimeout(() => {
         setJustRevealedIds((prev) => {
@@ -146,13 +178,42 @@ export function StarterDraftView({
     revealTimersRef.current.push(doneTimer);
   };
 
+  const handleRipOpenPack = (idx: number) => {
+    const targetPack = starterPacks[idx];
+    if (!targetPack) return;
+    setOpenedPacks((prev) => ({ ...prev, [idx]: true }));
+    const peak = targetPack.highestTier ?? computePeakTier(targetPack.cards);
+    sfx.playRarityTeaser(peak);
+    if (flipMode === 'auto') {
+      startWaveReveal(targetPack.cards, true);
+    }
+  };
+
+  const flipSingleCard = (card: PlayerCard, packCards: PlayerCard[]) => {
+    const spots = pickSpotlightIds(packCards);
+    setRevealedIds((prev) => ({ ...prev, [card.cardId]: true }));
+    setJustRevealedIds((prev) => ({ ...prev, [card.cardId]: true }));
+    sfx.playCardFlip(card.tier);
+    if (spots.has(card.cardId)) {
+      setWalkoutQueue((prev) => (prev.some((x) => x.cardId === card.cardId) ? prev : [...prev, card]));
+    }
+    const t = window.setTimeout(() => {
+      setJustRevealedIds((prev) => {
+        const next = { ...prev };
+        delete next[card.cardId];
+        return next;
+      });
+    }, card.tier === '钻' ? 900 : card.tier === '金' ? 700 : 380);
+    revealTimersRef.current.push(t);
+  };
+
   const handleSwitchPack = (nextIdx: number) => {
     if (nextIdx === packIdx) return;
-    // Settle any in-flight wave animation on current pack cleanly before switching
     if (waveActive && starterPacks[packIdx]) {
       revealAllInstant(starterPacks[packIdx]!.cards);
     } else {
       clearRevealTimers();
+      setWalkoutQueue([]);
     }
     setPackIdx(nextIdx);
   };
@@ -180,6 +241,8 @@ export function StarterDraftView({
 
   const activePack = starterPacks[packIdx]!;
   const isPackOpened = Boolean(openedPacks[packIdx]);
+  const allActiveRevealed = isPackOpened && activePack.cards.every((c) => revealedIds[c.cardId]);
+  const highestTier: CardTier = activePack.highestTier ?? computePeakTier(activePack.cards);
   const selectedIds = isPackOpened ? (localDrafts[packIdx] ?? []) : [];
   const selectedCards = selectedIds
     .map((id) => activePack.cards.find((c) => c.cardId === id))
@@ -187,6 +250,22 @@ export function StarterDraftView({
 
   const importCount = selectedCards.filter((c) => c.region !== 'CN').length;
   const roles = getRolesOfSquad(selectedCards);
+  const missingCoreRoles = useMemo<AgentRole[]>(() => {
+    if (selectedCards.length !== 5) return [];
+    const missing: AgentRole[] = [];
+    if (!roles.has('controller')) missing.push('controller');
+    if (!roles.has('initiator')) missing.push('initiator');
+    return missing;
+  }, [selectedCards.length, roles]);
+  const sameTeamPairs = useMemo(() => {
+    let pairs = 0;
+    for (let i = 0; i < selectedCards.length; i++) {
+      for (let j = i + 1; j < selectedCards.length; j++) {
+        if (selectedCards[i]!.team === selectedCards[j]!.team) pairs++;
+      }
+    }
+    return pairs;
+  }, [selectedCards]);
   const hasDupPlayer = new Set(selectedCards.map((c) => c.playerId)).size !== selectedCards.length;
   const canConfirm = isPackOpened && selectedCards.length === 5 && importCount <= 2 && !hasDupPlayer;
 
@@ -231,7 +310,6 @@ export function StarterDraftView({
     try {
       await onSaveDraft(packIdx, next);
     } catch {
-      // Roll back optimistic selection if server save fails
       setLocalDrafts((prev) => ({ ...prev, [packIdx]: prevIds }));
     }
   };
@@ -250,32 +328,26 @@ export function StarterDraftView({
 
   return (
     <div className="stack">
-      {/* Clear Pack-Rule Callout */}
+      {/* Unified Pack-Rule Callout */}
       <div className="attribution-banner blue" style={{ padding: '7px 12px' }}>
-        <strong>三选一卡包建队（单包锁 5 人，不可跨包混选）</strong>
-        <span>可全部拆开对比 3 包推荐均分后，锁定最强一包的 5 人首发开启赛年。</span>
+        <strong>启航招募包三选一（每包 8 张，单包锁 5 人）</strong>
+        <span>自由跨队混搭 · 每包保底金/钻核心 · 海外外援全员精英银+且高金钻率，拆完 3 包对比后锁最优一包开赛。</span>
       </div>
 
-      {/* 5-Slot Compact Header */}
-      <section className="sticky-slots-bar">
-        <div className="row-between" style={{ gap: 6 }}>
-          <div className="row" style={{ gap: 5 }}>
-            <strong style={{ fontSize: 14 }}>包 {packIdx + 1} 首发 {selectedCards.length}/5</strong>
-            <span className={`badge ${importCount > 2 ? 'badge-red' : 'badge-amber'}`}>外援 {importCount}/2</span>
-            {(['duelist', 'controller', 'initiator', 'sentinel'] as AgentRole[]).map((r) => (
-              <span key={r} className={`badge ${roles.has(r) ? 'badge-green' : ''}`} style={{ padding: '1px 6px' }}>
-                {ROLE_LABELS[r].slice(0, 1)}
-              </span>
-            ))}
-          </div>
-          <div className="row" style={{ gap: 6 }}>
+      {/* 2-Row Clean Sticky Workbench Bar */}
+      <section className="sticky-slots-bar stack" style={{ gap: 7 }}>
+        <div className="row-between" style={{ gap: 6, flexWrap: 'nowrap' }}>
+          <strong style={{ fontSize: 14, whiteSpace: 'nowrap' }}>
+            包 {packIdx + 1} 首发 {selectedCards.length}/5
+          </strong>
+          <div className="row" style={{ gap: 6, flexWrap: 'nowrap' }}>
             <button
               type="button"
               className="btn btn-sm"
               onClick={() => void applyRecommended()}
               disabled={busy || !openedPacks[packIdx]}
             >
-              推荐
+              一键配阵
             </button>
             <button
               type="button"
@@ -286,6 +358,20 @@ export function StarterDraftView({
               确认开赛
             </button>
           </div>
+        </div>
+
+        <div className="row" style={{ gap: 5, flexWrap: 'wrap' }}>
+          <span className={`badge ${importCount > 2 ? 'badge-red' : 'badge-amber'} num`}>
+            外援 {importCount}/2
+          </span>
+          {(['duelist', 'controller', 'initiator', 'sentinel'] as AgentRole[]).map((r) => (
+            <span key={r} className={`badge ${roles.has(r) ? 'badge-green' : ''}`} style={{ padding: '2px 7px' }}>
+              {ROLE_LABELS[r]}
+            </span>
+          ))}
+          {sameTeamPairs > 0 && (
+            <span className="badge badge-cyan num">同队默契 {sameTeamPairs} 对</span>
+          )}
         </div>
 
         <div className="slots-strip">
@@ -305,103 +391,165 @@ export function StarterDraftView({
                       {c.name}
                     </span>
                     <span className="num" style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                      {c.tier}{c.rating}
+                      {c.tier} {c.rating}
                     </span>
                   </>
                 ) : (
-                  <span style={{ fontSize: 12 }}>{isPackOpened ? `空 ${slot + 1}` : '待开包'}</span>
+                  <span style={{ fontSize: 12 }}>{isPackOpened ? `空位 ${slot + 1}` : '待拆封'}</span>
                 )}
               </button>
             );
           })}
         </div>
         {importCount > 2 && (
-          <div style={{ marginTop: 6, color: 'var(--red-lip)', fontSize: 12, fontWeight: 800 }}>
-            外援上限 2 名，请点卡片换下 1 名外援
+          <div style={{ color: 'var(--red-lip)', fontSize: 12, fontWeight: 800 }}>
+            外援上限 2 名，请点击已选卡片换下 1 名外援
           </div>
         )}
-        {isPackOpened && selectedCards.length === 0 && !waveActive && (
-          <div style={{ marginTop: 6, color: 'var(--ink-muted)', fontSize: 12, fontWeight: 700, textAlign: 'center' }}>
-            点下方卡片挑 5 名首发，或点右上「推荐」一键配阵
+        {missingCoreRoles.length > 0 && importCount <= 2 && (
+          <div className="feedback-note tone-blue" style={{ padding: '6px 10px' }} role="note">
+            <span>
+              提示：当前阵容缺少【{missingCoreRoles.map((r) => ROLE_LABELS[r]).join('、')}】，开赛后将由队友池外补位（也可在赛后「球探试训包」定向补齐）
+            </span>
+          </div>
+        )}
+        {isPackOpened && selectedCards.length === 0 && !waveActive && allActiveRevealed && (
+          <div style={{ color: 'var(--ink-muted)', fontSize: 12, fontWeight: 700, textAlign: 'center' }}>
+            点击下方卡片挑选 5 名首发，或点右上「一键配阵」快速组队
           </div>
         )}
       </section>
 
-      {/* Pack Switcher Row with proper ARIA tablist/tab/aria-selected + Avg Rating + Best Badge */}
-      <div className="row-between" style={{ gap: 6 }}>
-        <div className="segmented" role="tablist" aria-label="选择启动卡包">
+      {/* Pack Switcher Grid + Quick Actions */}
+      <div className="stack" style={{ gap: 6 }}>
+        <div className="pack-tabs-grid-3" role="tablist" aria-label="选择启动卡包">
           {[0, 1, 2].map((i) => {
             const p = starterPacks[i]!;
             const avg = packAvgRatings[i] ?? 0;
             const isBest = bestOpenedPackIdx === i;
+            const isSelected = packIdx === i;
             return (
               <button
                 key={i}
                 type="button"
                 role="tab"
-                aria-selected={packIdx === i}
+                aria-selected={isSelected}
+                className={`pack-tab-btn ${isSelected ? 'active' : ''}`}
                 onClick={() => handleSwitchPack(i)}
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 2,
+                  padding: '7px 6px',
+                  borderRadius: 12,
+                  border: isSelected ? '2px solid var(--blue)' : '1.5px solid var(--border)',
+                  borderBottom: isSelected ? '3px solid var(--blue-lip)' : '3px solid var(--border-lip)',
+                  background: isSelected ? 'var(--blue-soft)' : 'var(--bg-canvas)',
+                  color: isSelected ? 'var(--blue)' : 'var(--ink)',
+                  minWidth: 0,
+                }}
               >
-                <span>
-                  包 {i + 1}
-                  {openedPacks[i] ? ` · 均${avg.toFixed(1)}` : ''}
-                  {openedPacks[i] && p.diamondCount > 0 ? `(${p.diamondCount}钻)` : ''}
+                <div className="row" style={{ gap: 4, flexWrap: 'nowrap', justifyContent: 'center' }}>
+                  <strong style={{ fontSize: 13, whiteSpace: 'nowrap' }}>包 {i + 1}</strong>
+                  {isBest && (
+                    <span className="badge badge-green" style={{ padding: '0 5px', fontSize: 11 }}>
+                      推荐
+                    </span>
+                  )}
+                </div>
+                <span className="num" style={{ fontSize: 12, fontWeight: 700, color: 'var(--ink-secondary)', whiteSpace: 'nowrap' }}>
+                  {openedPacks[i]
+                    ? `均 ${avg.toFixed(1)}${p.diamondCount > 0 ? ` · 钻 ${p.diamondCount}` : ''}`
+                    : '未拆封'}
                 </span>
-                {isBest && (
-                  <span className="badge badge-green" style={{ marginLeft: 4, padding: '0 5px' }}>
-                    最佳推荐
-                  </span>
-                )}
               </button>
             );
           })}
         </div>
-        {!Object.values(openedPacks).every(Boolean) ? (
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => {
-              setOpenedPacks({ 0: true, 1: true, 2: true });
-              const allCards = starterPacks.flatMap((p) => p.cards);
-              revealAllInstant(allCards);
-              sfx.playCardFlip(allCards.some((c) => c.tier === '钻') ? '钻' : '金');
-            }}
-          >
-            三包全开
-          </button>
-        ) : waveActive ? (
-          <button type="button" className="btn btn-sm" onClick={() => revealAllInstant(activePack.cards)}>
-            跳过动画
-          </button>
-        ) : (
-          <div className="row" style={{ gap: 4 }}>
-            <span className="badge badge-blue">CN {activePack.cnCount}</span>
-            <span className="badge badge-amber">外 {activePack.importCount}</span>
+
+        <div className="row-between" style={{ gap: 6 }}>
+          <div className="row" style={{ gap: 5 }}>
+            {openedPacks[packIdx] ? (
+              <>
+                <span className="badge badge-blue num">CN 本土 {activePack.cnCount}</span>
+                <span className="badge badge-amber num">精英外援 {activePack.importCount}</span>
+                {activePack.diamondCount > 0 && (
+                  <span className="badge badge-cyan num">钻卡 {activePack.diamondCount}</span>
+                )}
+              </>
+            ) : (
+              <span style={{ fontSize: 12, color: 'var(--ink-muted)', fontWeight: 700 }}>
+                滑动封口撕开，或点右侧三包全开快速对比
+              </span>
+            )}
           </div>
-        )}
+          {!Object.values(openedPacks).every(Boolean) ? (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => {
+                setOpenedPacks({ 0: true, 1: true, 2: true });
+                const allCards = starterPacks.flatMap((p) => p.cards);
+                revealAllInstant(allCards);
+                sfx.playCardFlip(allCards.some((c) => c.tier === '钻') ? '钻' : '金');
+              }}
+            >
+              三包全开
+            </button>
+          ) : null}
+        </div>
       </div>
 
-      {/* Single-Screen 5×2 Ten-Card Pack Tray */}
+      {/* Physical Pack Foil Envelope OR 4x2 Collector Card Grid */}
       {!openedPacks[packIdx] ? (
-        <section className="card stack" style={{ alignItems: 'center', textAlign: 'center', padding: '32px 16px' }}>
-          <IconSparkle size={28} style={{ color: 'var(--blue)' }} />
-          <h2 style={{ margin: 0, fontSize: 18, fontWeight: 900 }}>全球混池启动包 #{packIdx + 1}</h2>
-          <span style={{ fontSize: 13, color: 'var(--ink-muted)' }}>10 张同屏波浪揭晓 · 切换卡包自动保留阵容</span>
-          <button
-            type="button"
-            className="btn btn-primary"
-            style={{ minWidth: 200, marginTop: 4 }}
-            onClick={() => {
-              setOpenedPacks((prev) => ({ ...prev, [packIdx]: true }));
-              startWaveReveal(activePack.cards);
-            }}
-          >
-            开启本包（十连揭晓）
-          </button>
-        </section>
+        <PackFoilEnvelope
+          key={`starter-env-${packIdx}`}
+          kind="starter"
+          customTitle={`启航招募包 #${packIdx + 1}`}
+          packBadge={`${activePack.cards.length} 张选手卡`}
+          actionLabel={`撕开启航包 #${packIdx + 1}（${flipMode === 'auto' ? '波浪揭晓' : '手动搓牌'}）`}
+          onRipComplete={() => handleRipOpenPack(packIdx)}
+          extraControls={
+            <div className="segmented" role="group" aria-label="翻牌模式">
+              <button
+                type="button"
+                aria-pressed={flipMode === 'auto'}
+                onClick={() => setFlipMode('auto')}
+              >
+                自动波浪翻牌
+              </button>
+              <button
+                type="button"
+                aria-pressed={flipMode === 'manual'}
+                onClick={() => setFlipMode('manual')}
+              >
+                手动逐张搓牌
+              </button>
+            </div>
+          }
+        />
       ) : (
         <>
-          <div className="card-grid-compact-5">
+          <PackTeaserBar
+            highestTier={highestTier}
+            flipMode={flipMode}
+            onToggleFlipMode={(nextMode) => {
+              setFlipMode(nextMode);
+              if (nextMode === 'auto') {
+                const unrevealed = activePack.cards.filter((c) => !revealedIds[c.cardId]);
+                if (unrevealed.length) startWaveReveal(unrevealed, true);
+              } else {
+                clearRevealTimers();
+                setWaveActive(false);
+              }
+            }}
+            allRevealed={allActiveRevealed}
+            onRevealAll={() => revealAllInstant(activePack.cards)}
+          />
+
+          <div className={activePack.cards.length <= 8 ? 'card-grid-pack-4' : 'card-grid-compact-5'}>
             {activePack.cards.map((card) => {
               const isSelected = selectedIds.includes(card.cardId);
               const blockedBySamePlayer = !isSelected && selectedCards.some((c) => c.playerId === card.playerId);
@@ -414,9 +562,11 @@ export function StarterDraftView({
                   inspected={previewCard?.cardId === card.cardId}
                   dimmed={blockedBySamePlayer}
                   revealState={rState}
+                  manualFlipHint={flipMode === 'manual' && rState === 'hidden'}
                   onClick={() => {
                     if (rState === 'hidden') {
-                      revealAllInstant(activePack.cards);
+                      if (flipMode === 'manual') flipSingleCard(card, activePack.cards);
+                      else revealAllInstant(activePack.cards);
                       return;
                     }
                     void toggleCard(card);
@@ -426,7 +576,6 @@ export function StarterDraftView({
             })}
           </div>
 
-          {/* Compact Active Card Inspector Bar */}
           {previewCard && revealedIds[previewCard.cardId] && (
             <div className="card-inspector-bar">
               <div className="row" style={{ gap: 8, minWidth: 0, flex: 1, flexWrap: 'nowrap' }}>
@@ -466,7 +615,7 @@ export function StarterDraftView({
         </>
       )}
 
-      {/* Dual-Card Comparison Quick Strip -> Opens Accessible BottomSheet */}
+      {/* Dual-Card Comparison Quick Strip */}
       {compareCards.length > 0 && (
         <section className="card row-between" style={{ gap: 8, padding: '8px 12px' }}>
           <div className="row" style={{ gap: 6 }}>
@@ -495,6 +644,11 @@ export function StarterDraftView({
         </section>
       )}
 
+      <WalkoutSpotlight
+        card={walkoutQueue[0] ?? null}
+        onDismiss={() => setWalkoutQueue((prev) => prev.slice(1))}
+      />
+
       <BottomSheet
         open={compareSheetOpen && compareCards.length > 0}
         onClose={() => setCompareSheetOpen(false)}
@@ -502,27 +656,77 @@ export function StarterDraftView({
         closeLabel="关闭"
       >
         <div style={{ display: 'grid', gridTemplateColumns: `repeat(${Math.max(1, compareCards.length)}, minmax(0, 1fr))`, gap: 10 }}>
-          {compareCards.map((c) => (
-            <div key={c.cardId} className="card-subtle stack" style={{ gap: 6, padding: 10 }}>
-              <div className="row-between" style={{ gap: 4 }}>
-                <strong style={{ fontSize: 14 }}>{c.name}</strong>
-                <span className={`tier-chip tier-${c.tier}`}>{c.tier}{c.rating}</span>
-              </div>
-              <div className="num" style={{ fontSize: 12, fontWeight: 800 }}>
-                枪法 {c.AIM} · 协同 {c.SYN} · 意识 {c.SEN}
-              </div>
-              <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
-                {c.region !== 'CN' ? `${c.region} 外援` : 'CN 本土'} · {c.team}
-                {c.igl ? ' · IGL' : ''}
-              </div>
-              <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>特工：{c.agents.join(' / ')}</div>
-              {(c.moment || c.trait) && (
-                <div className="badge badge-cyan" style={{ alignSelf: 'flex-start' }}>
-                  {c.moment ? `★ ${c.moment}` : `◆ ${c.trait}`}
+          {compareCards.map((c, idx) => {
+            const other = compareCards.length === 2 ? compareCards[1 - idx]! : null;
+            const compareRows: Array<{ label: string; value: number; otherValue: number | null }> = [
+              { label: '总评', value: c.rating, otherValue: other ? other.rating : null },
+              { label: '枪法 AIM', value: c.AIM, otherValue: other ? other.AIM : null },
+              { label: '协同 SYN', value: c.SYN, otherValue: other ? other.SYN : null },
+              { label: '意识 SEN', value: c.SEN, otherValue: other ? other.SEN : null },
+            ];
+            return (
+              <div key={c.cardId} className="card-subtle stack" style={{ gap: 8, padding: 10 }}>
+                <div className="row" style={{ gap: 8, flexWrap: 'nowrap' }}>
+                  <div className="inspector-avatar" style={{ width: 38, height: 38 }}>
+                    <img
+                      src={cardPortraitUrl(c)}
+                      alt={c.name}
+                      onError={applyImageFallback(PORTRAIT_FALLBACK_DATA_URI)}
+                    />
+                  </div>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="row" style={{ gap: 4, flexWrap: 'nowrap' }}>
+                      <strong className="truncate-text" style={{ fontSize: 14 }}>{c.name}</strong>
+                      <span className={`tier-chip tier-${c.tier}`}>{c.tier} {c.rating}</span>
+                    </div>
+                    <div style={{ fontSize: 12, color: 'var(--ink-secondary)' }}>
+                      {c.region !== 'CN' ? `${c.region} 精英外援` : 'CN 本土'} · {c.team}
+                      {c.igl ? ' · IGL' : ''}
+                    </div>
+                  </div>
                 </div>
-              )}
-            </div>
-          ))}
+
+                <div className="stack num" style={{ gap: 5 }}>
+                  {compareRows.map((row) => {
+                    const delta = row.otherValue !== null ? row.value - row.otherValue : 0;
+                    const isWinner = row.otherValue !== null && delta > 0;
+                    return (
+                      <div
+                        key={row.label}
+                        className="row-between"
+                        style={{
+                          padding: '4px 7px',
+                          borderRadius: 7,
+                          background: isWinner ? 'var(--blue-soft)' : 'var(--bg-canvas)',
+                          border: isWinner ? '1px solid var(--blue-border)' : '1px solid var(--border)',
+                          fontSize: 12,
+                        }}
+                      >
+                        <span style={{ color: 'var(--ink-secondary)', fontWeight: 700 }}>{row.label}</span>
+                        <span className="row" style={{ gap: 4, flexWrap: 'nowrap' }}>
+                          <strong style={{ color: isWinner ? 'var(--blue)' : 'var(--ink)', fontSize: 13 }}>
+                            {row.value}
+                          </strong>
+                          {isWinner && (
+                            <strong style={{ color: 'var(--blue)', fontSize: 12 }}>
+                              +{delta}
+                            </strong>
+                          )}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+
+                <div style={{ fontSize: 12, color: 'var(--ink-muted)' }}>特工：{c.agents.join(' / ')}</div>
+                {(c.moment || c.trait) && (
+                  <div className="badge badge-cyan" style={{ alignSelf: 'flex-start' }}>
+                    {c.moment ? `★ ${c.moment}` : `◆ ${c.trait}`}
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
         <button
           type="button"

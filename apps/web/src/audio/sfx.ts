@@ -164,6 +164,51 @@ export class SfxEngine {
     this.tone(420, 0.045, { type: 'triangle', gain: 0.04, endFreq: 560 });
   }
 
+  /** Foil tear burst when ripping open a card pack */
+  playPackRip(): void {
+    this.noiseBurst(0.08, 2200, 0.07);
+    this.tone(280, 0.12, { type: 'triangle', gain: 0.06, endFreq: 760 });
+    this.tone(520, 0.14, { type: 'sine', gain: 0.055, delaySec: 0.05, endFreq: 980 });
+  }
+
+  /** Anticipation shimmer right after pack tear indicating peak rarity inside */
+  playRarityTeaser(tier: CardTier): void {
+    if (tier === '钻') {
+      this.tone(440, 0.24, { type: 'sine', gain: 0.06, delaySec: 0.02, endFreq: 880 });
+      this.tone(659.25, 0.26, { type: 'triangle', gain: 0.065, delaySec: 0.09, endFreq: 1318.5 });
+      this.tone(1046.5, 0.3, { type: 'sine', gain: 0.07, delaySec: 0.16 });
+      return;
+    }
+    if (tier === '金') {
+      this.tone(392, 0.18, { type: 'triangle', gain: 0.06, delaySec: 0.02, endFreq: 587.33 });
+      this.tone(783.99, 0.24, { type: 'sine', gain: 0.065, delaySec: 0.1 });
+      return;
+    }
+    this.tone(493.88, 0.12, { type: 'triangle', gain: 0.045, delaySec: 0.02, endFreq: 659.25 });
+  }
+
+  /** Broadcast walkout fanfare for Diamond & marquee Gold spotlight reveals */
+  playWalkoutFanfare(tier: CardTier): void {
+    if (tier === '钻') {
+      this.tone(523.25, 0.18, { type: 'triangle', gain: 0.08, delaySec: 0 });
+      this.tone(659.25, 0.2, { type: 'sine', gain: 0.085, delaySec: 0.07 });
+      this.tone(783.99, 0.22, { type: 'sine', gain: 0.09, delaySec: 0.14 });
+      this.tone(1046.5, 0.34, { type: 'triangle', gain: 0.095, delaySec: 0.22 });
+      this.tone(1567.98, 0.42, { type: 'sine', gain: 0.075, delaySec: 0.3 });
+      return;
+    }
+    this.tone(440, 0.15, { type: 'triangle', gain: 0.075, delaySec: 0 });
+    this.tone(554.37, 0.18, { type: 'sine', gain: 0.08, delaySec: 0.075 });
+    this.tone(659.25, 0.26, { type: 'sine', gain: 0.085, delaySec: 0.15 });
+  }
+
+  /** Crisp stamp chime when officially signing a player */
+  playSigningStamp(): void {
+    this.tone(330, 0.09, { type: 'triangle', gain: 0.075, delaySec: 0, endFreq: 220 });
+    this.tone(659.25, 0.14, { type: 'sine', gain: 0.07, delaySec: 0.07 });
+    this.tone(987.77, 0.22, { type: 'sine', gain: 0.075, delaySec: 0.14 });
+  }
+
   playShot(playbackSpeed = 1): void {
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const minIntervalMs = Math.max(24, Math.round(85 / Math.max(0.5, playbackSpeed)));

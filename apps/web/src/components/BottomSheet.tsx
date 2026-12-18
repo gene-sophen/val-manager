@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 
 interface BottomSheetProps {
   open?: boolean;
@@ -60,7 +61,7 @@ export function BottomSheet({
 
   if (!open) return null;
 
-  return (
+  const sheetNode = (
     <div
       className="sheet-backdrop"
       role="presentation"
@@ -76,6 +77,7 @@ export function BottomSheet({
         style={{ gap: 12 }}
         onClick={(e) => e.stopPropagation()}
       >
+        <div className="sheet-handle" aria-hidden="true" />
         <div className="row-between" style={{ alignItems: 'center', flexWrap: 'nowrap', gap: 8 }}>
           <div id={headingId} style={{ minWidth: 0, flex: 1 }}>
             {titleSlot ?? <strong style={{ fontSize: 16 }}>{title}</strong>}
@@ -88,4 +90,6 @@ export function BottomSheet({
       </div>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(sheetNode, document.body) : sheetNode;
 }

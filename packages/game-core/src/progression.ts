@@ -80,6 +80,8 @@ export interface MapSettlementReport {
   coachClutchDelta: number;
   mapCoachDelta: number;
   mapLineupDelta: number;
+  teamBondDelta: number;
+  teamMasteryDelta: number;
   familiarityGains: Record<string, number>;
   clinicalScore: number | null;
   tacticalScore: number;
@@ -104,8 +106,8 @@ export function settleMapProgression(
   // Map coach (60% inherited across years) & lineup familiarity (40% seasonal)
   const beforeCoachMap = career.mapCoach[input.mapId] ?? 50;
   const beforeLineupMap = input.mapLineup[input.mapId] ?? 50;
-  const mapCoachDelta = 2.6 * ((won ? 1 : 0) - input.plannedExpected);
-  const mapLineupDelta = (won ? 2.0 : 1.0) * (1 - beforeLineupMap / 100);
+  const mapCoachDelta = 3.8 * ((won ? 1 : 0) - input.plannedExpected);
+  const mapLineupDelta = (won ? 3.5 : 1.6) * (1 - beforeLineupMap / 108);
   career.mapCoach[input.mapId] = clamp(beforeCoachMap + mapCoachDelta);
   input.mapLineup[input.mapId] = clamp(beforeLineupMap + mapLineupDelta);
 
@@ -120,7 +122,7 @@ export function settleMapProgression(
 
   // Coach Tactics & Clutch evaluation:
   // Separates win-floor & outperformance bonus from naive mean-reversion toward 50
-  // so high-rated (70+) coaches winning expected maps earn steady growth instead of regressing!
+  // so winning matches visibly builds coach stats!
   const observedRate = input.rounds.filter((r) => r.homeWon).length / n;
   const probs = input.rounds.map((r) => r.expectedWinProb).filter(Number.isFinite);
   const expectedRate = probs.length === n ? probs.reduce((a, b) => a + b, 0) / n : null;
@@ -133,38 +135,40 @@ export function settleMapProgression(
   const beforeTactics = career.coach.战术;
   const beforeClutch = career.coach.临场;
 
-  const rawTacticsDelta = 9.5 * tacticalEdge + (won ? 0.35 : -0.25);
+  const rawTacticsDelta = 12.5 * tacticalEdge + (won ? 0.7 : -0.35);
   let tacticsDelta = clamp(
     rawTacticsDelta >= 0
-      ? rawTacticsDelta * (1 - beforeTactics / 125)
+      ? rawTacticsDelta * (1 - beforeTactics / 128)
       : rawTacticsDelta * (0.65 + beforeTactics / 140),
-    -1.8,
-    2.5
+    -2.2,
+    3.6
   );
   if (won && tacticalEdge >= -0.02) {
-    tacticsDelta = Math.max(0.08, tacticsDelta);
+    tacticsDelta = Math.max(0.35, tacticsDelta);
   }
   career.coach.战术 = clamp(beforeTactics + tacticsDelta);
 
   if (clinicalEdge !== null && expectedRate !== null) {
-    const rawClutchDelta = 12.5 * clinicalEdge + (won ? 0.35 : -0.30);
+    const rawClutchDelta = 15.0 * clinicalEdge + (won ? 0.7 : -0.35);
     let clutchDelta = clamp(
       rawClutchDelta >= 0
-        ? rawClutchDelta * (1 - beforeClutch / 125)
+        ? rawClutchDelta * (1 - beforeClutch / 128)
         : rawClutchDelta * (0.65 + beforeClutch / 140),
-      -1.8,
-      2.5
+      -2.2,
+      3.6
     );
     if (won && observedRate >= expectedRate - 0.03) {
-      clutchDelta = Math.max(0.08, clutchDelta);
+      clutchDelta = Math.max(0.35, clutchDelta);
     }
     career.coach.临场 = clamp(beforeClutch + clutchDelta);
   }
 
-  // Team steady growth & half-decay form toward 50
-  input.team.熟练 = clamp(input.team.熟练 + (won ? 1.2 : 0.6) * (1 - input.team.熟练 / 100));
-  input.team.羁绊 = clamp(input.team.羁绊 + (won ? 1.0 : 0.4) * (1 - input.team.羁绊 / 100));
-  input.team.状态 = clamp(50 + 0.5 * (input.team.状态 - 50));
+  // Team steady match-experience growth & softer form recovery toward 50
+  const beforeBond = input.team.羁绊;
+  const beforeMastery = input.team.熟练;
+  input.team.熟练 = clamp(input.team.熟练 + (won ? 2.4 : 1.1) * (1 - input.team.熟练 / 108));
+  input.team.羁绊 = clamp(input.team.羁绊 + (won ? 2.2 : 0.9) * (1 - input.team.羁绊 / 108));
+  input.team.状态 = clamp(50 + 0.62 * (input.team.状态 - 50));
 
   career.ledger.push(input.ledgerId);
 
@@ -174,6 +178,8 @@ export function settleMapProgression(
     coachClutchDelta: Math.round((career.coach.临场 - beforeClutch) * 100) / 100,
     mapCoachDelta: Math.round(mapCoachDelta * 100) / 100,
     mapLineupDelta: Math.round(mapLineupDelta * 100) / 100,
+    teamBondDelta: Math.round((input.team.羁绊 - beforeBond) * 100) / 100,
+    teamMasteryDelta: Math.round((input.team.熟练 - beforeMastery) * 100) / 100,
     familiarityGains,
     clinicalScore: clinicalScore !== null ? Math.round(clinicalScore * 10) / 10 : null,
     tacticalScore: Math.round(tacticalScore * 10) / 10,
